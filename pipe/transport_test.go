@@ -24,6 +24,13 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 )
 
+type droppedEvent struct {
+	plane  string
+	epoch  uint64
+	seq    uint64
+	reason error
+}
+
 func pemEncodeCert(t *testing.T, der []byte) []byte {
 	t.Helper()
 	buf := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
@@ -280,10 +287,16 @@ func TestTransportServerDropsReplayedAndStaleEpochFrames(t *testing.T) {
 
 	var mu sync.Mutex
 	var admitted []uint64
+	var drops []droppedEvent
 	srv.OnControl = func(_ string, frame *edgev1.PipeControlFrame) {
 		mu.Lock()
 		defer mu.Unlock()
 		admitted = append(admitted, frame.GetSequence())
+	}
+	srv.OnDroppedFrame = func(plane string, epoch, seq uint64, reason error) {
+		mu.Lock()
+		defer mu.Unlock()
+		drops = append(drops, droppedEvent{plane: plane, epoch: epoch, seq: seq, reason: reason})
 	}
 
 	if _, err := peer.Handshake(ctx, &edgev1.HandshakeRequest{ClientId: "ares-client", ProposedEpoch: 1}); err != nil {
@@ -318,9 +331,21 @@ func TestTransportServerDropsReplayedAndStaleEpochFrames(t *testing.T) {
 			t.Fatalf("admitted[%d] = %d, want %d", i, seq, i+1)
 		}
 	}
+	if len(drops) != 3 {
+		t.Fatalf("drop reasons recorded: %v", drops)
+	}
+	want := []error{ErrReplay, ErrEpochMismatch, ErrEpochMismatch}
+	for i, d := range drops {
+		if d.plane != "control" {
+			t.Fatalf("drops[%d].plane = %q, want control", i, d.plane)
+		}
+		if !errors.Is(d.reason, want[i]) {
+			t.Fatalf("drops[%d].reason = %v, want %v", i, d.reason, want[i])
+		}
+	}
 }
 
-func TestTransportServerDataPlaneAfterEpochAdvance(t *testing.T) {
+func TestTransportServerSequenceExhaustionTearsDownStream(t *testing.T) {
 	env := startTestServer(t)
 	srv := env.srv
 	peer, closeFn := dialRawPeer(t, env.lis, env.caPEM, env.clientCert, env.clientKey, true)
@@ -329,47 +354,119 @@ func TestTransportServerDataPlaneAfterEpochAdvance(t *testing.T) {
 	defer cancel()
 
 	admitted := make(chan uint64, 8)
-	srv.OnData = func(_ string, frame *edgev1.PipeDataFrame) {
+	srv.OnControl = func(_ string, frame *edgev1.PipeControlFrame) {
 		admitted <- frame.GetSequence()
+	}
+
+	if _, err := peer.Handshake(ctx, &edgev1.HandshakeRequest{ClientId: "ares-client", ProposedEpoch: 1}); err != nil {
+		t.Fatalf("Handshake: %v", err)
+	}
+	stream, err := peer.ControlStream(ctx)
+	if err != nil {
+		t.Fatalf("ControlStream: %v", err)
+	}
+	if err := stream.Send(&edgev1.PipeControlFrame{Epoch: 1, Sequence: ^uint64(0)}); err != nil {
+		t.Fatalf("Send(max seq): %v", err)
+	}
+	select {
+	case seq := <-admitted:
+		if seq != ^uint64(0) {
+			t.Fatalf("admitted seq = %d, want %d", seq, ^uint64(0))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("frame at max sequence was not admitted")
+	}
+	_ = stream.Send(&edgev1.PipeControlFrame{Epoch: 1, Sequence: 2})
+	if _, err := stream.Recv(); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("got %v, want ResourceExhausted (stream teardown forces epoch rotation)", err)
+	}
+}
+
+func TestTransportServerEpochAdvanceResetsBothPlanes(t *testing.T) {
+	env := startTestServer(t)
+	srv := env.srv
+	peer, closeFn := dialRawPeer(t, env.lis, env.caPEM, env.clientCert, env.clientKey, true)
+	defer closeFn()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	controlAdmitted := make(chan uint64, 8)
+	dataAdmitted := make(chan uint64, 8)
+	srv.OnControl = func(_ string, frame *edgev1.PipeControlFrame) {
+		controlAdmitted <- frame.GetSequence()
+	}
+	srv.OnData = func(_ string, frame *edgev1.PipeDataFrame) {
+		dataAdmitted <- frame.GetSequence()
 	}
 
 	if _, err := peer.Handshake(ctx, &edgev1.HandshakeRequest{ClientId: "ares-client", ProposedEpoch: 5}); err != nil {
 		t.Fatalf("Handshake: %v", err)
 	}
-	stream, err := peer.DataStream(ctx)
+	dataStream, err := peer.DataStream(ctx)
 	if err != nil {
 		t.Fatalf("DataStream: %v", err)
 	}
-	if err := stream.Send(&edgev1.PipeDataFrame{Epoch: 5, Sequence: 1}); err != nil {
-		t.Fatalf("Send: %v", err)
+	controlStream, err := peer.ControlStream(ctx)
+	if err != nil {
+		t.Fatalf("ControlStream: %v", err)
+	}
+	if err := dataStream.Send(&edgev1.PipeDataFrame{Epoch: 5, Sequence: 1}); err != nil {
+		t.Fatalf("Send data: %v", err)
+	}
+	if err := controlStream.Send(&edgev1.PipeControlFrame{Epoch: 5, Sequence: 1}); err != nil {
+		t.Fatalf("Send control: %v", err)
 	}
 	select {
-	case seq := <-admitted:
+	case seq := <-dataAdmitted:
 		if seq != 1 {
-			t.Fatalf("admitted seq = %d, want 1", seq)
+			t.Fatalf("data admitted seq = %d, want 1", seq)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("frame from committed epoch was not admitted")
+		t.Fatal("frame from committed epoch was not admitted on data plane")
 	}
-	_ = stream.CloseSend()
+	select {
+	case seq := <-controlAdmitted:
+		if seq != 1 {
+			t.Fatalf("control admitted seq = %d, want 1", seq)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("frame from committed epoch was not admitted on control plane")
+	}
+	_ = dataStream.CloseSend()
+	_ = controlStream.CloseSend()
 
 	if _, err := peer.Handshake(ctx, &edgev1.HandshakeRequest{ClientId: "ares-client", ProposedEpoch: 6}); err != nil {
 		t.Fatalf("Handshake(6): %v", err)
 	}
-	stream2, err := peer.DataStream(ctx)
+	dataStream2, err := peer.DataStream(ctx)
 	if err != nil {
 		t.Fatalf("DataStream(2): %v", err)
 	}
-	if err := stream2.Send(&edgev1.PipeDataFrame{Epoch: 6, Sequence: 1}); err != nil {
-		t.Fatalf("Send(new epoch): %v", err)
+	controlStream2, err := peer.ControlStream(ctx)
+	if err != nil {
+		t.Fatalf("ControlStream(2): %v", err)
+	}
+	if err := dataStream2.Send(&edgev1.PipeDataFrame{Epoch: 6, Sequence: 1}); err != nil {
+		t.Fatalf("Send data(new epoch): %v", err)
+	}
+	if err := controlStream2.Send(&edgev1.PipeControlFrame{Epoch: 6, Sequence: 1}); err != nil {
+		t.Fatalf("Send control(new epoch): %v", err)
 	}
 	select {
-	case seq := <-admitted:
+	case seq := <-dataAdmitted:
 		if seq != 1 {
-			t.Fatalf("admitted seq = %d, want 1", seq)
+			t.Fatalf("data admitted seq after advance = %d, want 1", seq)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("frame from committed new epoch was not admitted")
+		t.Fatal("seq 1 after epoch advance was not admitted on data plane")
+	}
+	select {
+	case seq := <-controlAdmitted:
+		if seq != 1 {
+			t.Fatalf("control admitted seq after advance = %d, want 1", seq)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("seq 1 after epoch advance was not admitted on control plane")
 	}
 }
 

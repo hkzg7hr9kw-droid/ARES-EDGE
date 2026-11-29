@@ -71,6 +71,9 @@ type TransportServer struct {
 	OnControl func(peerID string, frame *edgev1.PipeControlFrame)
 	// OnData is invoked only for admitted data frames.
 	OnData func(peerID string, frame *edgev1.PipeDataFrame)
+	// OnDroppedFrame is invoked for each frame dropped by the epoch/sequence
+	// gates, with the plane ("control"/"data"), frame header, and reason.
+	OnDroppedFrame func(plane string, epoch, seq uint64, reason error)
 }
 
 // NewTransportServer creates an Edge-side transport server.
@@ -132,8 +135,15 @@ func (s *TransportServer) sessionFor(ctx context.Context) (*serverSession, error
 	return st, nil
 }
 
+func (s *TransportServer) drop(plane string, epoch, seq uint64, reason error) {
+	if s.OnDroppedFrame != nil {
+		s.OnDroppedFrame(plane, epoch, seq, reason)
+	}
+}
+
 // ControlStream accepts control frames only after handshake commitment and
-// drops stale-epoch or replayed frames.
+// drops stale-epoch or replayed frames. Sequence exhaustion tears down the
+// stream with codes.ResourceExhausted to force epoch rotation.
 func (s *TransportServer) ControlStream(srv edgev1.PipeTransport_ControlStreamServer) error {
 	st, err := s.sessionFor(srv.Context())
 	if err != nil {
@@ -148,7 +158,11 @@ func (s *TransportServer) ControlStream(srv edgev1.PipeTransport_ControlStreamSe
 			return err
 		}
 		if gerr := st.gate.AcceptControl(in.GetEpoch(), in.GetSequence()); gerr != nil {
-			continue // DROP: replay, stale epoch, or exhausted sequence space.
+			s.drop("control", in.GetEpoch(), in.GetSequence(), gerr)
+			if errors.Is(gerr, ErrSequenceExhaustion) {
+				return status.Error(codes.ResourceExhausted, gerr.Error())
+			}
+			continue // DROP: replay or stale/unknown epoch.
 		}
 		if s.OnControl != nil {
 			s.OnControl(st.peerID, in)
@@ -157,7 +171,8 @@ func (s *TransportServer) ControlStream(srv edgev1.PipeTransport_ControlStreamSe
 }
 
 // DataStream accepts data frames only after handshake commitment and drops
-// stale-epoch or replayed frames.
+// stale-epoch or replayed frames. Sequence exhaustion tears down the stream
+// with codes.ResourceExhausted to force epoch rotation.
 func (s *TransportServer) DataStream(srv edgev1.PipeTransport_DataStreamServer) error {
 	st, err := s.sessionFor(srv.Context())
 	if err != nil {
@@ -172,7 +187,11 @@ func (s *TransportServer) DataStream(srv edgev1.PipeTransport_DataStreamServer) 
 			return err
 		}
 		if gerr := st.gate.AcceptData(in.GetEpoch(), in.GetSequence()); gerr != nil {
-			continue // DROP: replay, stale epoch, or exhausted sequence space.
+			s.drop("data", in.GetEpoch(), in.GetSequence(), gerr)
+			if errors.Is(gerr, ErrSequenceExhaustion) {
+				return status.Error(codes.ResourceExhausted, gerr.Error())
+			}
+			continue // DROP: replay or stale/unknown epoch.
 		}
 		if s.OnData != nil {
 			s.OnData(st.peerID, in)
