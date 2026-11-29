@@ -501,14 +501,20 @@ func TestTransportClientEndToEndEpochAndSequencing(t *testing.T) {
 	session := NewClientSession(0)
 	err := client.RunWithReconnect(ctx, session, func(ctx context.Context, streams *PipeStreams) error {
 		for i := 0; i < 3; i++ {
-			epoch, seq := session.NextControlFrame()
+			epoch, seq, err := session.NextControlFrame()
+			if err != nil {
+				return err
+			}
 			if err := streams.Control.Send(&edgev1.PipeControlFrame{
 				Epoch: epoch, Sequence: seq,
 				Payload: &edgev1.PipeControlFrame_Heartbeat{Heartbeat: &edgev1.Heartbeat{SentAtUnix: time.Now().Unix()}},
 			}); err != nil {
 				return err
 			}
-			epoch, seq = session.NextDataFrame()
+			epoch, seq, err = session.NextDataFrame()
+			if err != nil {
+				return err
+			}
 			if err := streams.Data.Send(&edgev1.PipeDataFrame{
 				Epoch:    epoch,
 				Sequence: seq,

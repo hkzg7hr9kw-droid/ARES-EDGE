@@ -233,28 +233,29 @@ func (s *ClientSession) CommitEpoch(newEpoch uint64) error {
 }
 
 // NextControlFrame allocates the next control frame header from the
-// control stream's independent sequence space.
-func (s *ClientSession) NextControlFrame() (epoch, seq uint64) {
+// control stream's independent sequence space. It fails closed with
+// ErrSequenceExhaustion rather than wrapping the sequence.
+func (s *ClientSession) NextControlFrame() (epoch, seq uint64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.controlSeq++
 	if s.controlSeq == math.MaxUint64 {
-		// Leave headroom: the gate reserves ^uint64(0) as exhaustion.
-		s.controlSeq = 1
+		return 0, 0, ErrSequenceExhaustion
 	}
-	return s.epoch, s.controlSeq
+	s.controlSeq++
+	return s.epoch, s.controlSeq, nil
 }
 
 // NextDataFrame allocates the next data frame header from the data stream's
-// independent sequence space.
-func (s *ClientSession) NextDataFrame() (epoch, seq uint64) {
+// independent sequence space. It fails closed with ErrSequenceExhaustion
+// rather than wrapping the sequence.
+func (s *ClientSession) NextDataFrame() (epoch, seq uint64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.dataSeq++
 	if s.dataSeq == math.MaxUint64 {
-		s.dataSeq = 1
+		return 0, 0, ErrSequenceExhaustion
 	}
-	return s.epoch, s.dataSeq
+	s.dataSeq++
+	return s.epoch, s.dataSeq, nil
 }
 
 // PipeStreams bundles live stream handles after a committed handshake.
@@ -338,9 +339,12 @@ func (c *TransportClient) RunWithReconnect(
 ) error {
 	attempt := uint64(0)
 	for {
-		err := c.connectAndRun(ctx, session, run)
+		committed, err := c.connectAndRun(ctx, session, run)
 		if err == nil {
 			return nil
+		}
+		if committed {
+			attempt = 0
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -362,15 +366,15 @@ func (c *TransportClient) connectAndRun(
 	ctx context.Context,
 	session *ClientSession,
 	run func(ctx context.Context, streams *PipeStreams) error,
-) error {
+) (committed bool, err error) {
 	client, closeFn, err := c.dialer(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer closeFn()
 	nonce, err := newNonce()
 	if err != nil {
-		return err
+		return false, err
 	}
 	resp, err := client.Handshake(ctx, &edgev1.HandshakeRequest{
 		ClientId:      c.ClientID,
@@ -379,25 +383,25 @@ func (c *TransportClient) connectAndRun(
 		IssuedAtUnix:  time.Now().Unix(),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !resp.GetAccepted() {
-		return fmt.Errorf("pipe: handshake rejected: %s", resp.GetRejectReason())
+		return false, fmt.Errorf("pipe: handshake rejected: %s", resp.GetRejectReason())
 	}
 	if err := session.CommitEpoch(resp.GetActiveEpoch()); err != nil {
-		return err
+		return false, err
 	}
 	control, err := client.ControlStream(ctx)
 	if err != nil {
-		return err
+		return true, err
 	}
 	data, err := client.DataStream(ctx)
 	if err != nil {
-		return err
+		return true, err
 	}
 	go c.pumpControl(control)
 	go c.pumpData(data)
-	return run(ctx, &PipeStreams{Control: control, Data: data})
+	return true, run(ctx, &PipeStreams{Control: control, Data: data})
 }
 
 func (c *TransportClient) pumpControl(stream edgev1.PipeTransport_ControlStreamClient) {

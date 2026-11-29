@@ -161,41 +161,48 @@ func binaryReadUint64(out *uint64) error {
 	return nil
 }
 
+// gateState is an immutable snapshot of a stream gate. Publishing it via a
+// single atomic pointer makes epoch validation and sequence update one
+// atomic step, so an in-flight admission can never straddle an epoch
+// advance and pollute a reset sequence space.
+type gateState struct {
+	epoch   uint64
+	lastSeq uint64
+}
+
 // StreamGate enforces, per stream, the replay/epoch invariant:
 //
 //	frame.epoch == active_epoch AND frame.sequence > last_accepted_sequence.
 //
-// It is lock-free: admission is an atomic CAS loop on the sequence counter.
+// It is lock-free: admission is an atomic CAS loop over the gate state.
 type StreamGate struct {
-	activeEpoch atomic.Uint64
-	lastSeq     atomic.Uint64
+	state atomic.Pointer[gateState]
 }
 
 // NewStreamGate creates a gate whose active epoch starts at epoch.
 func NewStreamGate(epoch uint64) *StreamGate {
 	g := &StreamGate{}
-	g.activeEpoch.Store(epoch)
-	g.lastSeq.Store(0)
+	g.state.Store(&gateState{epoch: epoch, lastSeq: 0})
 	return g
 }
 
 // Accept admits a frame if it satisfies the replay/epoch invariant.
 func (g *StreamGate) Accept(epoch, seq uint64) error {
-	if epoch != g.activeEpoch.Load() {
-		return ErrEpochMismatch
-	}
 	if seq == 0 {
 		return ErrReplay
 	}
 	for {
-		last := g.lastSeq.Load()
-		if last == math.MaxUint64 {
+		st := g.state.Load()
+		if epoch != st.epoch {
+			return ErrEpochMismatch
+		}
+		if st.lastSeq == math.MaxUint64 {
 			return ErrSequenceExhaustion
 		}
-		if seq <= last {
+		if seq <= st.lastSeq {
 			return ErrReplay
 		}
-		if g.lastSeq.CompareAndSwap(last, seq) {
+		if g.state.CompareAndSwap(st, &gateState{epoch: st.epoch, lastSeq: seq}) {
 			return nil
 		}
 	}
@@ -203,19 +210,19 @@ func (g *StreamGate) Accept(epoch, seq uint64) error {
 
 // ActiveEpoch returns the currently committed epoch.
 func (g *StreamGate) ActiveEpoch() uint64 {
-	return g.activeEpoch.Load()
+	return g.state.Load().epoch
 }
 
 // advanceEpoch moves the gate to newEpoch, which must be strictly greater
-// than the active epoch, and resets the sequence space.
+// than the active epoch, and resets the sequence space in the same atomic
+// step.
 func (g *StreamGate) advanceEpoch(newEpoch uint64) error {
 	for {
-		cur := g.activeEpoch.Load()
-		if newEpoch <= cur {
+		st := g.state.Load()
+		if newEpoch <= st.epoch {
 			return ErrEpochRegression
 		}
-		if g.activeEpoch.CompareAndSwap(cur, newEpoch) {
-			g.lastSeq.Store(0)
+		if g.state.CompareAndSwap(st, &gateState{epoch: newEpoch, lastSeq: 0}) {
 			return nil
 		}
 	}

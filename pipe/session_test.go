@@ -230,3 +230,58 @@ func TestSessionGateConcurrentAdmission(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestClientSessionSequenceAllocationFailsClosed(t *testing.T) {
+	s := NewClientSession(4)
+	epoch, seq, err := s.NextControlFrame()
+	if err != nil || epoch != 4 || seq != 1 {
+		t.Fatalf("NextControlFrame = %d, %d, %v", epoch, seq, err)
+	}
+	epoch, seq, err = s.NextDataFrame()
+	if err != nil || epoch != 4 || seq != 1 {
+		t.Fatalf("NextDataFrame = %d, %d, %v", epoch, seq, err)
+	}
+	s.controlSeq = math.MaxUint64
+	s.dataSeq = math.MaxUint64
+	if _, _, err := s.NextControlFrame(); !errors.Is(err, ErrSequenceExhaustion) {
+		t.Fatalf("control: got %v, want ErrSequenceExhaustion", err)
+	}
+	if _, _, err := s.NextDataFrame(); !errors.Is(err, ErrSequenceExhaustion) {
+		t.Fatalf("data: got %v, want ErrSequenceExhaustion", err)
+	}
+}
+
+func TestStreamGateAcceptDuringEpochAdvance(t *testing.T) {
+	g := NewStreamGate(1)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for seq := uint64(1); ; seq++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := g.Accept(1, seq); err != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(20 * time.Millisecond)
+	if err := g.advanceEpoch(2); err != nil {
+		t.Fatalf("advanceEpoch: %v", err)
+	}
+	close(stop)
+	wg.Wait()
+	if g.ActiveEpoch() != 2 {
+		t.Fatalf("ActiveEpoch = %d, want 2", g.ActiveEpoch())
+	}
+	if err := g.Accept(2, 1); err != nil {
+		t.Fatalf("new epoch sequence space must start clean after advance: %v", err)
+	}
+	if err := g.Accept(1, 1); !errors.Is(err, ErrEpochMismatch) {
+		t.Fatalf("old-epoch frame: got %v, want ErrEpochMismatch", err)
+	}
+}
