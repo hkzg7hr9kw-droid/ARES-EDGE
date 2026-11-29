@@ -1,0 +1,165 @@
+// ARES-EDGE v0.1 frozen protocol schema (Phase 0). Field numbers are frozen:
+// never renumber, reuse, or reassign reserved tags.
+syntax = "proto3";
+
+package ares.edge.v1;
+
+option go_package = "ares/edge/v1;edgev1";
+
+// Capability enumerates the only strictly typed actions an AI intent may
+// request. No raw shell execution exists at any layer.
+enum Capability {
+  CAP_UNSPECIFIED = 0;
+  CAP_RECON_DNS = 1;
+  CAP_RECON_HTTP = 2;
+  CAP_RECON_PORTSCAN = 3;
+  reserved 4 to 31;
+}
+
+enum DecisionStatus {
+  DECISION_STATUS_UNSPECIFIED = 0;
+  DECISION_ALLOW = 1;
+  DECISION_DENY = 2;
+  DECISION_DEFER = 3;
+}
+
+// KillReason is policy-driven. Kill behavior is never requested via
+// caller-supplied booleans.
+enum KillReason {
+  KILL_REASON_UNSPECIFIED = 0;
+  KILL_HUMAN = 1;
+  KILL_WATCHDOG = 2;
+  KILL_SCOPE_REVOKED = 3;
+  KILL_POLICY_VIOLATION = 4;
+  KILL_PIPE_FAILURE = 5;
+}
+
+message DNSRequest {
+  string hostname = 1;
+  string record_type = 2;
+}
+
+message HTTPRequest {
+  string url = 1;
+  string method = 2;
+  map<string, string> headers = 3;
+  bytes body = 4;
+}
+
+message PortScanRequest {
+  string target = 1;
+  repeated uint32 ports = 2;
+  uint32 timeout_ms = 3;
+}
+
+message SignedScope {
+  string scope_id = 1;
+  repeated string authorized_targets = 2;
+  repeated string excluded_targets = 3;
+  repeated uint32 allowed_ports = 4;
+  uint32 max_requests_per_sec = 5;
+  // UTC wall-clock expiration. Never compared against a monotonic clock.
+  int64 expires_at_unix = 6;
+  string issuer_key_id = 7;
+  string policy_version = 8;
+  // Ed25519 signature over SHA-256(canonical(ScopeData)).
+  bytes signature = 9;
+}
+
+message PolicyDecision {
+  string scope_id = 1;
+  Capability capability = 2;
+  DecisionStatus status = 3;
+  string reason = 4;
+  string policy_version = 5;
+}
+
+message Intent {
+  string intent_id = 1;
+  Capability capability = 2;
+  oneof request {
+    DNSRequest dns = 3;
+    HTTPRequest http = 4;
+    PortScanRequest portscan = 5;
+  }
+  SignedScope scope = 6;
+  string justification = 7;
+}
+
+message HandshakeRequest {
+  string client_id = 1;
+  // Proposed epoch must be strictly greater than the peer's active epoch.
+  uint64 proposed_epoch = 2;
+  bytes nonce = 3;
+  int64 issued_at_unix = 4;
+}
+
+message HandshakeResponse {
+  bool accepted = 1;
+  uint64 active_epoch = 2;
+  string server_id = 3;
+  string reject_reason = 4;
+  int64 expires_at_unix = 5;
+}
+
+// PipeControlFrame and PipeDataFrame maintain INDEPENDENT monotonic sequence
+// spaces within an epoch. Every frame must satisfy:
+//   frame.epoch == active_epoch AND frame.sequence > last_accepted_sequence
+// Any violation is dropped immediately (fail-closed).
+message PipeControlFrame {
+  uint64 epoch = 1;
+  uint64 sequence = 2;
+  oneof payload {
+    EmergencyKill kill = 3;
+    Heartbeat heartbeat = 4;
+  }
+}
+
+message PipeDataFrame {
+  uint64 epoch = 1;
+  uint64 sequence = 2;
+  Intent intent = 3;
+  PolicyDecision decision = 4;
+}
+
+message EmergencyKill {
+  KillReason reason = 1;
+  string scope_id = 2;
+  int64 issued_at_unix = 3;
+  string detail = 4;
+}
+
+message Heartbeat {
+  // UTC wall clock at send time.
+  int64 sent_at_unix = 1;
+  // Monotonic-clock uptime of the sender in nanoseconds.
+  uint64 uptime_ns = 2;
+}
+
+message TelemetryMetric {
+  string name = 1;
+  double value = 2;
+  int64 captured_at_unix = 3;
+  map<string, string> labels = 4;
+}
+
+// Append-only, hash-linked evidence chain record.
+message EvidenceRecord {
+  string record_id = 1;
+  int64 recorded_at_unix = 2;
+  string content_sha256 = 3;
+  string previous_record_hash = 4;
+  string record_hash = 5;
+  string scope_id = 6;
+  Capability capability = 7;
+}
+
+// PipeTransport requires a dedicated Handshake phase before any ControlStream
+// or DataStream frame is accepted:
+//   mTLS verify -> client identity verified -> epoch proposal ->
+//   Edge validates client & monotonic epoch -> epoch committed -> streams open.
+service PipeTransport {
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+  rpc ControlStream(stream PipeControlFrame) returns (stream PipeControlFrame);
+  rpc DataStream(stream PipeDataFrame) returns (stream PipeDataFrame);
+}
