@@ -1,0 +1,267 @@
+package broker
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	edgev1 "ares/proto/ares/edge/v1"
+)
+
+func TestValidateHTTPTarget(t *testing.T) {
+	sc := &edgev1.SignedScope{
+		ScopeId:           "s",
+		AuthorizedTargets: []string{"api.example.test"},
+		ExcludedTargets:   []string{"admin.example.test"},
+		AllowedPorts:      []uint32{80, 443},
+	}
+	tests := []struct {
+		name    string
+		url     string
+		wantErr bool
+	}{
+		{name: "https default port allowed", url: "https://api.example.test/x"},
+		{name: "http default port allowed", url: "http://api.example.test/x"},
+		{name: "explicit allowed port", url: "https://api.example.test:443/x"},
+		{name: "ftp scheme denied", url: "ftp://api.example.test/x", wantErr: true},
+		{name: "file scheme denied", url: "file:///etc/passwd", wantErr: true},
+		{name: "port not in allowed_ports denied", url: "https://api.example.test:8443/x", wantErr: true},
+		{name: "unauthorized host denied", url: "https://evil.example.test/x", wantErr: true},
+		{name: "excluded host denied", url: "https://admin.example.test/x", wantErr: true},
+		{name: "userinfo denied", url: "https://user:pass@api.example.test/x", wantErr: true},
+		{name: "empty host denied", url: "https:///path", wantErr: true},
+		{name: "unparseable denied", url: "http://api.example.test:port/x", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateHTTPTarget(tc.url, sc)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateHTTPTarget(%q) = %v, wantErr=%v", tc.url, err, tc.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), ErrEgressDenied.Error()) {
+				t.Fatalf("error must wrap ErrEgressDenied: %v", err)
+			}
+		})
+	}
+}
+
+func TestForbiddenIPClasses(t *testing.T) {
+	forbidden := []string{
+		"127.0.0.1", "127.8.8.8", "::1",
+		"10.1.2.3", "172.16.0.9", "192.168.1.1",
+		"169.254.169.254", "fe80::1",
+		"224.0.0.1", "ff02::1",
+		"0.0.0.0", "::",
+	}
+	for _, s := range forbidden {
+		if !forbiddenIP(net.ParseIP(s)) {
+			t.Fatalf("IP %s must be forbidden", s)
+		}
+	}
+	allowed := []string{"192.0.2.10", "198.51.100.7", "203.0.113.5", "8.8.8.8"}
+	for _, s := range allowed {
+		if forbiddenIP(net.ParseIP(s)) {
+			t.Fatalf("IP %s must not be forbidden", s)
+		}
+	}
+	if !forbiddenIP(nil) {
+		t.Fatal("nil IP must be forbidden")
+	}
+}
+
+func TestControlConnBlocksForbiddenAddresses(t *testing.T) {
+	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second)
+	if err := e.controlConn("tcp", "127.0.0.1:8080"); err == nil {
+		t.Fatal("dialing loopback must be refused at connect time")
+	}
+	if err := e.controlConn("tcp", "169.254.169.254:80"); err == nil {
+		t.Fatal("dialing the metadata address must be refused at connect time")
+	}
+	if err := e.controlConn("tcp", "192.0.2.10:443"); err != nil {
+		t.Fatalf("dialing a public documentation IP must pass the control hook: %v", err)
+	}
+	if err := e.controlConn("tcp", "not-an-address"); err == nil {
+		t.Fatal("undialable address must be refused")
+	}
+}
+
+func TestRedirectPolicyRevalidatesEveryHop(t *testing.T) {
+	sc := &edgev1.SignedScope{
+		ScopeId:           "s",
+		AuthorizedTargets: []string{"api.example.test"},
+		AllowedPorts:      []uint32{80, 443},
+	}
+	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second)
+	first, _ := http.NewRequest("GET", "http://api.example.test/a", nil)
+	first = first.WithContext(context.WithValue(context.Background(), scopeContextKey{}, sc))
+
+	hop, _ := http.NewRequest("GET", "http://api.example.test/b", nil)
+	hop = hop.WithContext(first.Context())
+	if err := e.redirectPolicy(hop, []*http.Request{first}); err != nil {
+		t.Fatalf("in-scope redirect hop must be allowed: %v", err)
+	}
+
+	offScope, _ := http.NewRequest("GET", "http://evil.example.test/b", nil)
+	offScope = offScope.WithContext(first.Context())
+	if err := e.redirectPolicy(offScope, []*http.Request{first}); err == nil {
+		t.Fatal("off-scope redirect hop must be refused")
+	}
+
+	nonHTTP, _ := http.NewRequest("GET", "ftp://api.example.test/b", nil)
+	nonHTTP = nonHTTP.WithContext(first.Context())
+	if err := e.redirectPolicy(nonHTTP, []*http.Request{first}); err == nil {
+		t.Fatal("scheme change on redirect must be refused")
+	}
+
+	tooMany := make([]*http.Request, maxRedirectHops)
+	for i := range tooMany {
+		tooMany[i] = first
+	}
+	if err := e.redirectPolicy(hop, tooMany); err == nil {
+		t.Fatal("more than maxRedirectHops must be refused")
+	}
+
+	noScope, _ := http.NewRequest("GET", "http://api.example.test/c", nil)
+	if err := e.redirectPolicy(noScope, []*http.Request{first}); err == nil {
+		t.Fatal("redirect without a bound scope must be refused")
+	}
+}
+
+func startMockEgressWithScope(t *testing.T, sc *edgev1.SignedScope, handler http.HandlerFunc) (*Broker, *HTTPExecutor) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	state := &mockState{
+		scopes:  map[string]*edgev1.SignedScope{sc.GetScopeId(): sc},
+		revoked: map[string]bool{},
+		nowUTC:  1800000000,
+		healthy: true,
+	}
+	b := New(state)
+	e := NewHTTPExecutor(b, 2*time.Second)
+	e.resolve = func(ctx context.Context, host string) ([]net.IP, error) {
+		if host == "api.example.test" {
+			return []net.IP{net.ParseIP("192.0.2.10")}, nil
+		}
+		if host == "internal.example.test" {
+			return []net.IP{net.ParseIP("10.0.0.5")}, nil
+		}
+		return nil, fmt.Errorf("no resolver entry for %q", host)
+	}
+	srvHost, srvPort, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	e.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", net.JoinHostPort(srvHost, srvPort))
+	}
+	e.client = &http.Client{
+		Timeout:       2 * time.Second,
+		Transport:     &http.Transport{DialContext: e.dial},
+		CheckRedirect: e.redirectPolicy,
+	}
+	return b, e
+}
+
+func startMockEgress(t *testing.T, handler http.HandlerFunc) (*Broker, *HTTPExecutor, *edgev1.SignedScope) {
+	t.Helper()
+	sc := signedScope(t, "scope-egress-1", 25)
+	b, e := startMockEgressWithScope(t, sc, handler)
+	return b, e, sc
+}
+
+func TestExecuteHTTPEndToEnd(t *testing.T) {
+	body := "recon-ok"
+	b, e, sc := startMockEgress(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, body)
+	})
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	resp, err := e.Execute(context.Background(), intent, lease)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	defer DrainAndClose(resp)
+	buf := new(bytes.Buffer)
+	if _, err := buf.ReadFrom(resp.Body); err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || buf.String() != body {
+		t.Fatalf("unexpected response: status=%d body=%q", resp.StatusCode, buf.String())
+	}
+	if lease.Consume() {
+		t.Fatal("lease must be consumed by Execute")
+	}
+}
+
+func TestExecuteBlocksPrivateResolution(t *testing.T) {
+	sc := signedScopeWithTargets(t, "scope-priv-1", 25, "internal.example.test")
+	b, e := startMockEgressWithScope(t, sc, func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("handler must not be reached for a private-resolution target")
+	})
+	intent := &edgev1.Intent{
+		IntentId:   "int-priv-1",
+		Capability: edgev1.Capability_CAP_RECON_HTTP,
+		Request: &edgev1.Intent_Http{
+			Http: &edgev1.HTTPRequest{Url: "http://internal.example.test/health", Method: "GET"},
+		},
+		Scope: sc,
+	}
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	_, err = e.Execute(context.Background(), intent, lease)
+	if err == nil || !strings.Contains(err.Error(), "forbidden IP class") {
+		t.Fatalf("DNS resolving to a private address must be refused, got %v", err)
+	}
+}
+
+func TestExecuteBlocksOffScopeRedirect(t *testing.T) {
+	b, e, sc := startMockEgress(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "http://evil.example.test/steal")
+		w.WriteHeader(http.StatusFound)
+	})
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	_, err = e.Execute(context.Background(), intent, lease)
+	if err == nil || !strings.Contains(err.Error(), "out of scope or excluded") {
+		t.Fatalf("off-scope redirect hop must be refused, got %v", err)
+	}
+}
+
+func TestExecuteRequiresLiveLease(t *testing.T) {
+	_, e, sc := startMockEgress(t, func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("handler must not be reached without a valid lease")
+	})
+	intent := httpIntent(sc)
+	if _, err := e.Execute(context.Background(), intent, nil); err == nil {
+		t.Fatal("nil lease must not authorize execution")
+	}
+	other := signedScopeWithTargets(t, "scope-egress-2", 25, "api.example.test")
+	b2, e2 := startMockEgressWithScope(t, other, func(w http.ResponseWriter, _ *http.Request) {})
+	lease2, _, err := b2.Dispatch(context.Background(), httpIntent(other), allowDecision(), time.Minute)
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	wrongCap := httpIntent(other)
+	wrongCap.Capability = edgev1.Capability_CAP_RECON_DNS
+	if _, err := e.Execute(context.Background(), wrongCap, lease2); err == nil || !strings.Contains(err.Error(), "CAP_RECON_HTTP") {
+		t.Fatalf("non-HTTP capability must be refused, got %v", err)
+	}
+	b2.SetPolicyGeneration(1)
+	if _, err := e2.Execute(context.Background(), httpIntent(other), lease2); err == nil || !strings.Contains(err.Error(), reasonDenyLeaseInvalid) {
+		t.Fatalf("execution bound to a stale policy generation must fail closed, got %v", err)
+	}
+}
