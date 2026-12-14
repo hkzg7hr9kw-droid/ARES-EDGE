@@ -262,7 +262,10 @@ func (s *ClientSession) CommitEpoch(newEpoch uint64) error {
 // client missed the HandshakeResponse, and its retry proposing E is rejected
 // as a regression). Unlike CommitEpoch, adopting the epoch the Edge already
 // committed is not a regression, and the sequence counters reset so the next
-// proposal is CommittedEpoch + 1 with clean sequence spaces.
+// proposal is CommittedEpoch + 1 with clean sequence spaces. Through
+// TransportClient, streams open only after the next handshake is accepted
+// and committed, so no frame is ever emitted under the resynced epoch
+// before CommitEpoch(CommittedEpoch + 1) succeeds.
 func (s *ClientSession) ResyncEpoch(committedEpoch uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -374,20 +377,31 @@ func newNonce() ([]byte, error) {
 // RunWithReconnect dials, performs the mTLS handshake committing
 // proposed_epoch = current + 1, opens both streams, and invokes run. On any
 // error it retries with full-jitter exponential backoff (capped at 60s)
-// until ctx is cancelled or run returns nil.
+// until ctx is cancelled or run returns nil. Fix C resyncs are bounded: more
+// than maxConsecutiveResyncs consecutive rejection-driven resyncs without an
+// accepted handshake abort the loop.
 func (c *TransportClient) RunWithReconnect(
 	ctx context.Context,
 	session *ClientSession,
 	run func(ctx context.Context, streams *PipeStreams) error,
 ) error {
 	attempt := uint64(0)
+	resyncs := 0
 	for {
-		committed, err := c.connectAndRun(ctx, session, run)
+		committed, resynced, err := c.connectAndRun(ctx, session, run)
 		if err == nil {
 			return nil
 		}
 		if committed {
 			attempt = 0
+		}
+		if resynced {
+			resyncs++
+			if resyncs > maxConsecutiveResyncs {
+				return fmt.Errorf("pipe: exceeded %d consecutive handshake resyncs without an accepted handshake; last rejection: %v", maxConsecutiveResyncs, err)
+			}
+		} else {
+			resyncs = 0
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -405,19 +419,24 @@ func (c *TransportClient) RunWithReconnect(
 	}
 }
 
+// connectAndRun performs one dial + handshake + stream-open + run cycle.
+// resynced reports that the rejection was an epoch regression whose
+// committed epoch the session adopted (Fix C); RunWithReconnect bounds
+// consecutive resyncs so a pathological server cannot walk the client epoch
+// toward exhaustion.
 func (c *TransportClient) connectAndRun(
 	ctx context.Context,
 	session *ClientSession,
 	run func(ctx context.Context, streams *PipeStreams) error,
-) (committed bool, err error) {
+) (committed, resynced bool, err error) {
 	client, closeFn, err := c.dialer(ctx)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer closeFn()
 	nonce, err := newNonce()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	resp, err := client.Handshake(ctx, &edgev1.HandshakeRequest{
 		ClientId:      c.ClientID,
@@ -426,32 +445,35 @@ func (c *TransportClient) connectAndRun(
 		IssuedAtUnix:  time.Now().Unix(),
 	})
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if !resp.GetAccepted() {
-		if committed := resp.GetActiveEpoch(); committed != 0 {
-			// Fix C: the rejection reports the Edge's committed epoch. Adopt
-			// it so the next reconnect proposes committed + 1 instead of
-			// spinning on a dead epoch. A resync failure cannot mask the
-			// original rejection.
-			_ = session.ResyncEpoch(committed)
+		// Fix C: only an epoch-regression rejection reports the committed
+		// epoch worth adopting. Auth/identity/policy rejections must never
+		// move the client epoch. A resync failure cannot mask the original
+		// rejection.
+		if resp.GetRejectReason() == ErrEpochRegression.Error() {
+			if committedEpoch := resp.GetActiveEpoch(); committedEpoch != 0 {
+				_ = session.ResyncEpoch(committedEpoch)
+				return false, true, fmt.Errorf("pipe: handshake rejected: %s", resp.GetRejectReason())
+			}
 		}
-		return false, fmt.Errorf("pipe: handshake rejected: %s", resp.GetRejectReason())
+		return false, false, fmt.Errorf("pipe: handshake rejected: %s", resp.GetRejectReason())
 	}
 	if err := session.CommitEpoch(resp.GetActiveEpoch()); err != nil {
-		return false, err
+		return false, false, err
 	}
 	control, err := client.ControlStream(ctx)
 	if err != nil {
-		return true, err
+		return true, false, err
 	}
 	data, err := client.DataStream(ctx)
 	if err != nil {
-		return true, err
+		return true, false, err
 	}
 	go c.pumpControl(control)
 	go c.pumpData(data)
-	return true, run(ctx, &PipeStreams{Control: control, Data: data})
+	return true, false, run(ctx, &PipeStreams{Control: control, Data: data})
 }
 
 func (c *TransportClient) pumpControl(stream edgev1.PipeTransport_ControlStreamClient) {

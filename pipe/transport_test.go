@@ -663,3 +663,75 @@ func TestTransportClientResyncsAfterLostHandshakeResponse(t *testing.T) {
 		t.Fatalf("session must be committed to epoch 6 after resync; next proposal = %d, want 7", session.ProposeEpoch())
 	}
 }
+
+// rejectingServer always refuses handshakes, optionally reporting a
+// committed epoch, to exercise Fix C client-side resync guardrails.
+type rejectingServer struct {
+	edgev1.UnimplementedPipeTransportServer
+	rejectReason string
+	activeEpoch  uint64
+}
+
+func (s *rejectingServer) Handshake(context.Context, *edgev1.HandshakeRequest) (*edgev1.HandshakeResponse, error) {
+	return &edgev1.HandshakeResponse{
+		Accepted:     false,
+		ServerId:     "stub",
+		RejectReason: s.rejectReason,
+		ActiveEpoch:  s.activeEpoch,
+	}, nil
+}
+
+func startRejectingServer(t *testing.T, reason string, activeEpoch uint64) *TransportClient {
+	t.Helper()
+	caPEM, caKey := generateTestCA(t)
+	serverCert, serverKey := generateTestCert(t, caPEM, caKey, "ares-edge", true)
+	serverProvider, err := NewCertProvider(serverCert, serverKey)
+	if err != nil {
+		t.Fatalf("NewCertProvider(server): %v", err)
+	}
+	serverTLS, err := NewMTLSConfig(true, caPEM, serverProvider)
+	if err != nil {
+		t.Fatalf("NewMTLSConfig(server): %v", err)
+	}
+	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLS)))
+	edgev1.RegisterPipeTransportServer(grpcServer, &rejectingServer{rejectReason: reason, activeEpoch: activeEpoch})
+	lis := bufconn.Listen(1024 * 1024)
+	go func() { _ = grpcServer.Serve(lis) }()
+	t.Cleanup(grpcServer.Stop)
+
+	clientCert, clientKey := generateTestCert(t, caPEM, caKey, "ares-client", false)
+	clientProvider, err := NewCertProvider(clientCert, clientKey)
+	if err != nil {
+		t.Fatalf("NewCertProvider(client): %v", err)
+	}
+	clientTLS, err := NewMTLSConfig(false, caPEM, clientProvider)
+	if err != nil {
+		t.Fatalf("NewMTLSConfig(client): %v", err)
+	}
+	clientTLS.ServerName = "localhost"
+	return newBufconnClient(t, lis, clientTLS)
+}
+
+func TestRunWithReconnectBoundsConsecutiveResyncs(t *testing.T) {
+	client := startRejectingServer(t, ErrEpochRegression.Error(), 100)
+	client.BackoffBase = time.Millisecond
+	session := NewClientSession(0)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := client.RunWithReconnect(ctx, session, func(context.Context, *PipeStreams) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "consecutive handshake resyncs") {
+		t.Fatalf("pathological server walking the client epoch must abort: %v", err)
+	}
+}
+
+func TestResyncNeverFiresOnNonEpochRejections(t *testing.T) {
+	client := startRejectingServer(t, "deny: identity not authorized", 99)
+	session := NewClientSession(0)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	client.BackoffBase = time.Millisecond
+	_ = client.RunWithReconnect(ctx, session, func(context.Context, *PipeStreams) error { return nil })
+	if session.ProposeEpoch() != 1 {
+		t.Fatalf("non-epoch rejection must not move the client epoch; next proposal = %d, want 1", session.ProposeEpoch())
+	}
+}

@@ -38,6 +38,11 @@ var ErrSequenceExhaustion = errors.New("pipe: stream sequence space exhausted")
 // MaxBackoff caps reconnect backoff at 60s.
 const MaxBackoff = 60 * time.Second
 
+// maxConsecutiveResyncs bounds Fix C lost-response recovery: consecutive
+// handshake rejections that trigger a resync with no accepted handshake in
+// between must abort instead of walking the client epoch toward exhaustion.
+const maxConsecutiveResyncs = 4
+
 // CertProvider holds a short-lived TLS certificate behind an atomic pointer
 // so Edge certificates can rotate with zero downtime and without ever
 // serving a nil certificate: unset state fails closed.

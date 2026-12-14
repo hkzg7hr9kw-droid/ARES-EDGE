@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -263,5 +264,79 @@ func TestExecuteRequiresLiveLease(t *testing.T) {
 	b2.SetPolicyGeneration(1)
 	if _, err := e2.Execute(context.Background(), httpIntent(other), lease2); err == nil || !strings.Contains(err.Error(), reasonDenyLeaseInvalid) {
 		t.Fatalf("execution bound to a stale policy generation must fail closed, got %v", err)
+	}
+}
+
+func TestValidateHTTPTargetRejectsIPv6ZoneIDs(t *testing.T) {
+	sc := &edgev1.SignedScope{
+		ScopeId:           "s",
+		AuthorizedTargets: []string{"api.example.test"},
+		AllowedPorts:      []uint32{80, 443},
+	}
+	for _, raw := range []string{
+		"http://[fe80::1%25eth0]/",
+		"https://[::1%25lo]:443/",
+	} {
+		if err := ValidateHTTPTarget(raw, sc); err == nil {
+			t.Fatalf("zone-identifier host %q must be refused", raw)
+		}
+	}
+}
+
+func TestRedirectPolicyStripsSensitiveHeadersOnHostChange(t *testing.T) {
+	sc := &edgev1.SignedScope{
+		ScopeId:           "s",
+		AuthorizedTargets: []string{"api.example.test", "mirror.example.test"},
+		AllowedPorts:      []uint32{80, 443},
+	}
+	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second)
+	first, _ := http.NewRequest("GET", "http://api.example.test/a", nil)
+	first = first.WithContext(context.WithValue(context.Background(), scopeContextKey{}, sc))
+	first.Header.Set("Authorization", "Bearer secret")
+	first.Header.Set("Cookie", "session=secret")
+	first.Header.Set("X-Custom", "keep")
+
+	sameHost, _ := http.NewRequest("GET", "http://api.example.test/b", nil)
+	sameHost = sameHost.WithContext(first.Context())
+	sameHost.Header = first.Header.Clone()
+	if err := e.redirectPolicy(sameHost, []*http.Request{first}); err != nil {
+		t.Fatalf("same-host hop must be allowed: %v", err)
+	}
+	if sameHost.Header.Get("Authorization") == "" {
+		t.Fatal("same-host hop must keep its headers")
+	}
+
+	crossHost, _ := http.NewRequest("GET", "http://mirror.example.test/b", nil)
+	crossHost = crossHost.WithContext(first.Context())
+	crossHost.Header = first.Header.Clone()
+	if err := e.redirectPolicy(crossHost, []*http.Request{first}); err != nil {
+		t.Fatalf("in-scope cross-host hop must be allowed: %v", err)
+	}
+	if crossHost.Header.Get("Authorization") != "" || crossHost.Header.Get("Cookie") != "" || crossHost.Header.Get("Proxy-Authorization") != "" {
+		t.Fatalf("cross-host hop must strip credential headers, got %v", crossHost.Header)
+	}
+	if crossHost.Header.Get("X-Custom") != "keep" {
+		t.Fatalf("non-credential headers must survive the scrub, got %q", crossHost.Header.Get("X-Custom"))
+	}
+}
+
+func TestExecuteCapsResponseBodyReads(t *testing.T) {
+	big := bytes.Repeat([]byte("A"), int(maxResponseBodyBytes)+4096)
+	b, e, sc := startMockEgress(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(big)
+	})
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	resp, err := e.Execute(context.Background(), intent, lease)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	n, _ := io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if n != maxResponseBodyBytes {
+		t.Fatalf("readable body = %d bytes, want capped at %d", n, maxResponseBodyBytes)
 	}
 }

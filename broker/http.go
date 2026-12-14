@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -19,6 +20,15 @@ import (
 
 // maxRedirectHops bounds redirect following; every hop is re-validated.
 const maxRedirectHops = 10
+
+// maxResponseBodyBytes caps how much of any response body may be read, so an
+// authorized target cannot exhaust memory before the lease watchdog fires.
+const maxResponseBodyBytes = int64(1) << 20
+
+// sensitiveRedirectHeaders are stripped from a redirect request when the hop
+// changes host: the scope authorizes each target, but it never authorizes
+// replaying the intent's credentials at a different one.
+var sensitiveRedirectHeaders = []string{"Authorization", "Cookie", "Proxy-Authorization"}
 
 // ErrEgressDenied reports a refused outbound HTTP target or hop.
 var ErrEgressDenied = errors.New("broker: HTTP egress denied")
@@ -51,6 +61,9 @@ func ValidateHTTPTarget(rawURL string, sc *edgev1.SignedScope) error {
 	host := parsed.Hostname()
 	if host == "" {
 		return fmt.Errorf("%w: URL %q has no host", ErrEgressDenied, rawURL)
+	}
+	if strings.Contains(host, "%") {
+		return fmt.Errorf("%w: IPv6 zone identifiers are not permitted in the target host", ErrEgressDenied)
 	}
 	port := parsed.Port()
 	if port == "" {
@@ -165,8 +178,9 @@ func (e *HTTPExecutor) controlConn(network, address string) error {
 }
 
 // redirectPolicy re-validates every redirect hop (Fix F): the new target
-// must again satisfy scheme/port/host scope checks, and the hop count is
-// capped. The signed scope travels on the request context.
+// must again satisfy scheme/port/host scope checks, the hop count is capped,
+// and credential-bearing headers are stripped when the hop changes host. The
+// signed scope travels on the request context.
 func (e *HTTPExecutor) redirectPolicy(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxRedirectHops {
 		return fmt.Errorf("%w: more than %d redirect hops", ErrEgressDenied, maxRedirectHops)
@@ -174,6 +188,11 @@ func (e *HTTPExecutor) redirectPolicy(req *http.Request, via []*http.Request) er
 	sc, ok := req.Context().Value(scopeContextKey{}).(*edgev1.SignedScope)
 	if !ok || sc == nil {
 		return fmt.Errorf("%w: no signed scope bound to redirect target", ErrEgressDenied)
+	}
+	if req.URL.Host != via[len(via)-1].URL.Host {
+		for _, h := range sensitiveRedirectHeaders {
+			req.Header.Del(h)
+		}
 	}
 	return ValidateHTTPTarget(req.URL.String(), sc)
 }
@@ -220,16 +239,29 @@ func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent, lease
 	if err != nil {
 		return nil, fmt.Errorf("%w: outbound request failed: %v", ErrEgressDenied, err)
 	}
+	// Cap the readable body at maxResponseBodyBytes so a response from an
+	// authorized target cannot exhaust memory before the lease watchdog or
+	// the request context ends the execution.
+	resp.Body = limitBody(resp.Body)
 	return resp, nil
 }
 
+// limitBody wraps rc so at most maxResponseBodyBytes can be read.
+func limitBody(rc io.ReadCloser) io.ReadCloser {
+	return struct {
+		io.Reader
+		io.Closer
+	}{io.LimitReader(rc, maxResponseBodyBytes), rc}
+}
+
 // DrainAndClose reads and closes the response body so the connection is not
-// leaked; callers must always invoke it.
+// leaked; callers must always invoke it. The read is capped at
+// maxResponseBodyBytes.
 func DrainAndClose(resp *http.Response) {
 	if resp == nil || resp.Body == nil {
 		return
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseBodyBytes))
 	_ = resp.Body.Close()
 }
 
