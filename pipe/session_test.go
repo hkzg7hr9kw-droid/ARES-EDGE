@@ -251,6 +251,113 @@ func TestClientSessionSequenceAllocationFailsClosed(t *testing.T) {
 	}
 }
 
+func TestClientSessionCommitEpochResetsSequences(t *testing.T) {
+	s := NewClientSession(1)
+	if _, seq, err := s.NextControlFrame(); err != nil || seq != 1 {
+		t.Fatalf("NextControlFrame = %v, %v", seq, err)
+	}
+	if _, seq, err := s.NextDataFrame(); err != nil || seq != 1 {
+		t.Fatalf("NextDataFrame = %v, %v", seq, err)
+	}
+	if _, seq, _ := s.NextControlFrame(); seq != 2 {
+		t.Fatalf("control sequence must advance within an epoch, got %d", seq)
+	}
+
+	if err := s.CommitEpoch(2); err != nil {
+		t.Fatalf("CommitEpoch(2): %v", err)
+	}
+	epoch, seq, err := s.NextControlFrame()
+	if err != nil || epoch != 2 || seq != 1 {
+		t.Fatalf("control sequence must reset to 1 on commit: got epoch=%d seq=%d err=%v", epoch, seq, err)
+	}
+	epoch, seq, err = s.NextDataFrame()
+	if err != nil || epoch != 2 || seq != 1 {
+		t.Fatalf("data sequence must reset to 1 on commit: got epoch=%d seq=%d err=%v", epoch, seq, err)
+	}
+	if err := s.CommitEpoch(2); !errors.Is(err, ErrEpochRegression) {
+		t.Fatalf("equal epoch commit: got %v, want ErrEpochRegression", err)
+	}
+}
+
+func TestClientSessionResyncEpoch(t *testing.T) {
+	s := NewClientSession(4)
+	if _, seq, err := s.NextControlFrame(); err != nil || seq != 1 {
+		t.Fatalf("NextControlFrame = %v, %v", seq, err)
+	}
+	if _, seq, _ := s.NextDataFrame(); seq != 1 {
+		t.Fatalf("data sequence must be allocatable, got %d", seq)
+	}
+
+	if err := s.ResyncEpoch(7); err != nil {
+		t.Fatalf("ResyncEpoch(7): %v", err)
+	}
+	epoch, seq, err := s.NextControlFrame()
+	if err != nil || epoch != 7 || seq != 1 {
+		t.Fatalf("sequence space must reset on resync: got epoch=%d seq=%d err=%v", epoch, seq, err)
+	}
+	if s.ProposeEpoch() != 8 {
+		t.Fatalf("ProposeEpoch after resync = %d, want 8", s.ProposeEpoch())
+	}
+	if err := s.ResyncEpoch(6); !errors.Is(err, ErrEpochRegression) {
+		t.Fatalf("resync below committed epoch: got %v, want ErrEpochRegression", err)
+	}
+	if err := s.ResyncEpoch(7); err != nil {
+		t.Fatalf("resync to the committed epoch must be a no-op, got %v", err)
+	}
+}
+
+func TestSessionGateAdmissionAtomicWithEpochAdvance(t *testing.T) {
+	s := NewSessionGate(1)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for seq := uint64(1); ; seq++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := s.AcceptControl(1, seq); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for seq := uint64(1); ; seq++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := s.AcceptData(1, seq); err != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(20 * time.Millisecond)
+	if err := s.AdvanceEpoch(2); err != nil {
+		t.Fatalf("AdvanceEpoch(2): %v", err)
+	}
+	close(stop)
+	wg.Wait()
+
+	if err := s.AcceptControl(1, 1<<20); !errors.Is(err, ErrEpochMismatch) {
+		t.Fatalf("control plane on old epoch after advance: got %v, want ErrEpochMismatch", err)
+	}
+	if err := s.AcceptData(1, 1<<20); !errors.Is(err, ErrEpochMismatch) {
+		t.Fatalf("data plane on old epoch after advance: got %v, want ErrEpochMismatch", err)
+	}
+	if err := s.AcceptControl(2, 1); err != nil {
+		t.Fatalf("control gate must be on the new epoch: %v", err)
+	}
+	if err := s.AcceptData(2, 1); err != nil {
+		t.Fatalf("data gate must be on the new epoch: %v", err)
+	}
+}
+
 func TestStreamGateAcceptDuringEpochAdvance(t *testing.T) {
 	g := NewStreamGate(1)
 	stop := make(chan struct{})
