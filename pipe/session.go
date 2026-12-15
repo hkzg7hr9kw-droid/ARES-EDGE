@@ -38,6 +38,11 @@ var ErrSequenceExhaustion = errors.New("pipe: stream sequence space exhausted")
 // MaxBackoff caps reconnect backoff at 60s.
 const MaxBackoff = 60 * time.Second
 
+// maxConsecutiveResyncs bounds Fix C lost-response recovery: consecutive
+// handshake rejections that trigger a resync with no accepted handshake in
+// between must abort instead of walking the client epoch toward exhaustion.
+const maxConsecutiveResyncs = 4
+
 // CertProvider holds a short-lived TLS certificate behind an atomic pointer
 // so Edge certificates can rotate with zero downtime and without ever
 // serving a nil certificate: unset state fails closed.
@@ -244,13 +249,21 @@ func NewSessionGate(epoch uint64) *SessionGate {
 	}
 }
 
-// AcceptControl admits a control-plane frame.
+// AcceptControl admits a control-plane frame. Admission holds the session
+// mutex (Fix B): no frame is admitted while a cross-plane epoch advance is
+// in progress, so an in-flight admission can never validate against the old
+// epoch on one plane while the other plane has already moved on.
 func (s *SessionGate) AcceptControl(epoch, seq uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.control.Accept(epoch, seq)
 }
 
-// AcceptData admits a data-plane frame.
+// AcceptData admits a data-plane frame under the same coordinated locking as
+// AcceptControl (Fix B).
 func (s *SessionGate) AcceptData(epoch, seq uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.data.Accept(epoch, seq)
 }
 
@@ -262,7 +275,10 @@ func (s *SessionGate) Epoch() uint64 {
 }
 
 // AdvanceEpoch commits newEpoch across both stream gates atomically with
-// respect to other epoch changes. It rejects newEpoch <= current.
+// respect to other epoch changes and with respect to every frame admission
+// (AcceptControl/AcceptData hold the same mutex, Fix B). It rejects
+// newEpoch <= current and never leaves the two planes on different epochs
+// while any admission can observe them.
 func (s *SessionGate) AdvanceEpoch(newEpoch uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

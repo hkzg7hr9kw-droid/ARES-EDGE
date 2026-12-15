@@ -186,3 +186,16 @@ func portAllowed(port uint32, allowed []uint32) bool {
 	}
 	return false
 }
+
+// TargetAuthorized reports whether target is explicitly authorized by the
+// signed scope (exclusions always win). Exported for the Phase 3 broker
+// egress validator; it changes no Stage 1 evaluation behavior.
+func TargetAuthorized(target string, sc *edgev1.SignedScope) bool {
+	return targetAuthorized(target, sc)
+}
+
+// PortAllowed reports whether port is listed in the signed scope's
+// allowed_ports. Exported for the Phase 3 broker egress validator.
+func PortAllowed(port uint32, allowed []uint32) bool {
+	return portAllowed(port, allowed)
+}

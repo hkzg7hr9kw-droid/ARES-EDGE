@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,11 +41,25 @@ func DefaultClientLeafVerifier(ctx context.Context) (*x509.Certificate, error) {
 	return tlsInfo.State.VerifiedChains[0][0], nil
 }
 
-// clientIdentity derives a stable peer identity from a verified leaf
-// certificate, preferring the Common Name.
+// clientIdentity derives the transport identity of a verified peer from
+// explicit SANs only (Fix D): a URI SAN if present, else a DNS SAN. The
+// CommonName is never trusted for identity. A certificate carrying no SAN
+// falls back to its SHA-256 fingerprint, so every credential is its own
+// identity and nothing identity-bearing is implied by a CN. SAN-based
+// identity is rotation-stable: a reissued certificate carrying the same
+// logical SAN maps to the same peer session.
+//
+// This identity keys transport state (session gates) only. It is distinct
+// from authorization: what a peer may do is decided exclusively by the
+// signed-scope policy engine, never by the certificate identity.
 func clientIdentity(leaf *x509.Certificate) string {
-	if leaf.Subject.CommonName != "" {
-		return "cn:" + leaf.Subject.CommonName
+	for _, uri := range leaf.URIs {
+		if uri != nil && uri.String() != "" {
+			return "uri:" + uri.String()
+		}
+	}
+	if len(leaf.DNSNames) > 0 && strings.TrimSpace(leaf.DNSNames[0]) != "" {
+		return "dns:" + strings.TrimSpace(leaf.DNSNames[0])
 	}
 	sum := sha256.Sum256(leaf.Raw)
 	return "cert:" + hex.EncodeToString(sum[:8])
@@ -93,7 +108,10 @@ func (s *TransportServer) reject(reason string) *edgev1.HandshakeResponse {
 }
 
 // Handshake performs mTLS client identity verification and commits the
-// client's monotonic epoch proposal.
+// client's monotonic epoch proposal. A rejected proposal reports the peer's
+// currently committed epoch in active_epoch (Fix C): a client that lost the
+// HandshakeResponse of an accepted earlier handshake resyncs to it and
+// proposes CommittedEpoch + 1 instead of retrying a dead epoch forever.
 func (s *TransportServer) Handshake(ctx context.Context, req *edgev1.HandshakeRequest) (*edgev1.HandshakeResponse, error) {
 	leaf, err := DefaultClientLeafVerifier(ctx)
 	if err != nil {
@@ -111,7 +129,9 @@ func (s *TransportServer) Handshake(ctx context.Context, req *edgev1.HandshakeRe
 		s.sessions[peerID] = st
 	}
 	if err := st.gate.AdvanceEpoch(req.GetProposedEpoch()); err != nil {
-		return s.reject(err.Error()), nil
+		rej := s.reject(err.Error())
+		rej.ActiveEpoch = st.gate.Epoch()
+		return rej, nil
 	}
 	return &edgev1.HandshakeResponse{
 		Accepted:    true,
@@ -222,6 +242,9 @@ func (s *ClientSession) ProposeEpoch() uint64 {
 }
 
 // CommitEpoch adopts the epoch committed by the Edge, rejecting regressions.
+// Both per-plane sequence counters reset to 0 in the same critical section so
+// every new epoch starts its sequence spaces cleanly at 1 with no stale
+// carryover from a prior epoch (Fix A).
 func (s *ClientSession) CommitEpoch(newEpoch uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -229,6 +252,29 @@ func (s *ClientSession) CommitEpoch(newEpoch uint64) error {
 		return ErrEpochRegression
 	}
 	s.epoch = newEpoch
+	s.controlSeq = 0
+	s.dataSeq = 0
+	return nil
+}
+
+// ResyncEpoch adopts the Edge's currently committed epoch after a rejected
+// handshake (Fix C lost-response recovery: the Edge committed epoch E, the
+// client missed the HandshakeResponse, and its retry proposing E is rejected
+// as a regression). Unlike CommitEpoch, adopting the epoch the Edge already
+// committed is not a regression, and the sequence counters reset so the next
+// proposal is CommittedEpoch + 1 with clean sequence spaces. Through
+// TransportClient, streams open only after the next handshake is accepted
+// and committed, so no frame is ever emitted under the resynced epoch
+// before CommitEpoch(CommittedEpoch + 1) succeeds.
+func (s *ClientSession) ResyncEpoch(committedEpoch uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if committedEpoch < s.epoch {
+		return ErrEpochRegression
+	}
+	s.epoch = committedEpoch
+	s.controlSeq = 0
+	s.dataSeq = 0
 	return nil
 }
 
@@ -331,20 +377,31 @@ func newNonce() ([]byte, error) {
 // RunWithReconnect dials, performs the mTLS handshake committing
 // proposed_epoch = current + 1, opens both streams, and invokes run. On any
 // error it retries with full-jitter exponential backoff (capped at 60s)
-// until ctx is cancelled or run returns nil.
+// until ctx is cancelled or run returns nil. Fix C resyncs are bounded: more
+// than maxConsecutiveResyncs consecutive rejection-driven resyncs without an
+// accepted handshake abort the loop.
 func (c *TransportClient) RunWithReconnect(
 	ctx context.Context,
 	session *ClientSession,
 	run func(ctx context.Context, streams *PipeStreams) error,
 ) error {
 	attempt := uint64(0)
+	resyncs := 0
 	for {
-		committed, err := c.connectAndRun(ctx, session, run)
+		committed, resynced, err := c.connectAndRun(ctx, session, run)
 		if err == nil {
 			return nil
 		}
 		if committed {
 			attempt = 0
+		}
+		if resynced {
+			resyncs++
+			if resyncs > maxConsecutiveResyncs {
+				return fmt.Errorf("pipe: exceeded %d consecutive handshake resyncs without an accepted handshake; last rejection: %v", maxConsecutiveResyncs, err)
+			}
+		} else {
+			resyncs = 0
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -362,19 +419,24 @@ func (c *TransportClient) RunWithReconnect(
 	}
 }
 
+// connectAndRun performs one dial + handshake + stream-open + run cycle.
+// resynced reports that the rejection was an epoch regression whose
+// committed epoch the session adopted (Fix C); RunWithReconnect bounds
+// consecutive resyncs so a pathological server cannot walk the client epoch
+// toward exhaustion.
 func (c *TransportClient) connectAndRun(
 	ctx context.Context,
 	session *ClientSession,
 	run func(ctx context.Context, streams *PipeStreams) error,
-) (committed bool, err error) {
+) (committed, resynced bool, err error) {
 	client, closeFn, err := c.dialer(ctx)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer closeFn()
 	nonce, err := newNonce()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	resp, err := client.Handshake(ctx, &edgev1.HandshakeRequest{
 		ClientId:      c.ClientID,
@@ -383,25 +445,35 @@ func (c *TransportClient) connectAndRun(
 		IssuedAtUnix:  time.Now().Unix(),
 	})
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if !resp.GetAccepted() {
-		return false, fmt.Errorf("pipe: handshake rejected: %s", resp.GetRejectReason())
+		// Fix C: only an epoch-regression rejection reports the committed
+		// epoch worth adopting. Auth/identity/policy rejections must never
+		// move the client epoch. A resync failure cannot mask the original
+		// rejection.
+		if resp.GetRejectReason() == ErrEpochRegression.Error() {
+			if committedEpoch := resp.GetActiveEpoch(); committedEpoch != 0 {
+				_ = session.ResyncEpoch(committedEpoch)
+				return false, true, fmt.Errorf("pipe: handshake rejected: %s", resp.GetRejectReason())
+			}
+		}
+		return false, false, fmt.Errorf("pipe: handshake rejected: %s", resp.GetRejectReason())
 	}
 	if err := session.CommitEpoch(resp.GetActiveEpoch()); err != nil {
-		return false, err
+		return false, false, err
 	}
 	control, err := client.ControlStream(ctx)
 	if err != nil {
-		return true, err
+		return true, false, err
 	}
 	data, err := client.DataStream(ctx)
 	if err != nil {
-		return true, err
+		return true, false, err
 	}
 	go c.pumpControl(control)
 	go c.pumpData(data)
-	return true, run(ctx, &PipeStreams{Control: control, Data: data})
+	return true, false, run(ctx, &PipeStreams{Control: control, Data: data})
 }
 
 func (c *TransportClient) pumpControl(stream edgev1.PipeTransport_ControlStreamClient) {
