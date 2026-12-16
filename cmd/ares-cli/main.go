@@ -76,6 +76,17 @@ type config struct {
 	scopeIDFlag           string
 	intentIDFlag          string
 	executionIDFlag       string
+	dispatch              bool
+	pipeAddr              string
+	pipeServerName        string
+	pipeCAFile            string
+	pipeCertFile          string
+	pipeKeyFile           string
+	pipeClientID          string
+	dispatchTTL           time.Duration
+	pipeCAPEM             []byte
+	pipeCertPEM           []byte
+	pipeKeyPEM            []byte
 }
 
 type jsonProfile struct {
@@ -117,6 +128,14 @@ func parseConfig(args []string, stderr io.Writer) (*config, map[string]bool, err
 	fs.StringVar(&cfg.scopeIDFlag, "scope-id", "", "explicit scope_id for reproducible scope and approval binding (random if unset)")
 	fs.StringVar(&cfg.intentIDFlag, "intent-id", "", "explicit intent_id for reproducible approval binding (random if unset)")
 	fs.StringVar(&cfg.executionIDFlag, "execution-id", "", "explicit execution_id for reproducible approval binding (random if unset)")
+	fs.BoolVar(&cfg.dispatch, "dispatch", false, "dispatch the intent to the Edge over mTLS pipe after Evaluate → Reverify → broker lease authorization")
+	fs.StringVar(&cfg.pipeAddr, "pipe-addr", "", "Edge pipe endpoint host:port (required in -dispatch mode)")
+	fs.StringVar(&cfg.pipeServerName, "pipe-server-name", "", "TLS server name for the Edge pipe endpoint (required in -dispatch mode)")
+	fs.StringVar(&cfg.pipeCAFile, "pipe-ca-file", "", "path to the Edge CA certificate PEM (required in -dispatch mode)")
+	fs.StringVar(&cfg.pipeCertFile, "pipe-cert-file", "", "path to the planner client certificate PEM (required in -dispatch mode)")
+	fs.StringVar(&cfg.pipeKeyFile, "pipe-key-file", "", "path to the planner client TLS key PEM; must differ from -key-file (required in -dispatch mode)")
+	fs.StringVar(&cfg.pipeClientID, "pipe-client-id", "", "planner client identity for the pipe handshake (required in -dispatch mode)")
+	fs.DurationVar(&cfg.dispatchTTL, "dispatch-ttl", 30*time.Second, "intent dispatch TTL; capped by the signed scope's UTC expiry (must be > 0)")
 	if err := fs.Parse(args); err != nil {
 		return nil, nil, err
 	}
@@ -195,6 +214,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if !ok {
 		fmt.Fprintln(stderr, "ares-cli: signing key is not an Ed25519 key")
 		return exitDeny
+	}
+
+	if cfg.dispatch {
+		if err := validateDispatchConfig(cfg, pub); err != nil {
+			fmt.Fprintf(stderr, "ares-cli: %v\n", err)
+			return exitDeny
+		}
 	}
 
 	issuerKeyID := strings.TrimSpace(cfg.issuerKeyID)
@@ -413,6 +439,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		checker := policy.NewPreDispatchChecker(state, ring)
 		reDecision = checker.Reverify(context.Background(), intent, decision, executionID)
 		fmt.Fprintf(stdout, "pre-dispatch re-verification decision=%s reason=%q\n", reDecision.GetStatus().String(), reDecision.GetReason())
+	}
+
+	if cfg.dispatch && reDecision != nil && reDecision.GetStatus() == edgev1.DecisionStatus_DECISION_ALLOW {
+		return runDispatch(cfg, stdout, stderr, intent, reDecision, allowedCaps, effectiveHitl, scope)
 	}
 
 	switch decision.GetStatus() {
