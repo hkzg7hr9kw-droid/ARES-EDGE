@@ -127,7 +127,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		hitlCaps[hitlCap] = true
 	}
 
-	reqTarget, scopeTarget, err := validateTarget(cfg.target, cap)
+	reqTarget, err := validateTarget(cfg.target, cap)
 	if err != nil {
 		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
 		return exitDeny
@@ -177,7 +177,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	now := time.Now().UTC()
 	scope := &edgev1.SignedScope{
 		ScopeId:           scopeID,
-		AuthorizedTargets: append(authorized, scopeTarget),
+		AuthorizedTargets: authorized,
 		ExcludedTargets:   excluded,
 		AllowedPorts:      ports,
 		ExpiresAtUnix:     now.Add(time.Duration(cfg.ttlSeconds) * time.Second).Unix(),
@@ -331,42 +331,42 @@ func parsePorts(raw string) ([]uint32, error) {
 	return ports, nil
 }
 
-func validateTarget(raw string, cap edgev1.Capability) (requestTarget, scopeTarget string, err error) {
+func validateTarget(raw string, cap edgev1.Capability) (requestTarget string, err error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", "", errors.New("-target must not be empty")
+		return "", errors.New("-target must not be empty")
 	}
 	switch cap {
 	case edgev1.Capability_CAP_RECON_DNS:
 		normalized := strings.ToLower(trimmed)
 		if err := validateHostnameToken(normalized); err != nil {
-			return "", "", fmt.Errorf("-target: %w", err)
+			return "", fmt.Errorf("-target: %w", err)
 		}
-		return normalized, normalized, nil
+		return normalized, nil
 	case edgev1.Capability_CAP_RECON_HTTP:
 		parsed, err := url.ParseRequestURI(trimmed)
 		if err != nil {
-			return "", "", fmt.Errorf("-target: invalid URL %q for http capability", trimmed)
+			return "", fmt.Errorf("-target: invalid URL %q for http capability", trimmed)
 		}
 		if parsed.Scheme != "http" && parsed.Scheme != "https" {
-			return "", "", fmt.Errorf("-target: URL scheme %q is not http or https", parsed.Scheme)
+			return "", fmt.Errorf("-target: URL scheme %q is not http or https", parsed.Scheme)
 		}
 		host := parsed.Hostname()
 		if host == "" {
-			return "", "", fmt.Errorf("-target: URL %q has no host", trimmed)
+			return "", fmt.Errorf("-target: URL %q has no host", trimmed)
 		}
-		return trimmed, strings.ToLower(host), nil
+		return trimmed, nil
 	case edgev1.Capability_CAP_RECON_PORTSCAN:
 		normalized := strings.ToLower(trimmed)
 		if ip := net.ParseIP(normalized); ip != nil {
-			return normalized, normalized, nil
+			return normalized, nil
 		}
 		if err := validateHostnameToken(normalized); err != nil {
-			return "", "", fmt.Errorf("-target: %q is neither an IP address nor a valid hostname", trimmed)
+			return "", fmt.Errorf("-target: %q is neither an IP address nor a valid hostname", trimmed)
 		}
-		return normalized, normalized, nil
+		return normalized, nil
 	}
-	return "", "", fmt.Errorf("-target: unsupported capability %s", cap.String())
+	return "", fmt.Errorf("-target: unsupported capability %s", cap.String())
 }
 
 func validateHostnameToken(host string) error {

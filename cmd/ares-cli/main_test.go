@@ -76,7 +76,7 @@ func TestKeyFileWithDevEphemeralKeyRejected(t *testing.T) {
 }
 
 func TestDevEphemeralKeyWarnsOnStderr(t *testing.T) {
-	res := runCLI(t, "-dev-ephemeral-key", "-issuer-key-id", testKeyID, "-cap", "dns", "-target", testDNSHost)
+	res := runCLI(t, "-dev-ephemeral-key", "-issuer-key-id", testKeyID, "-cap", "dns", "-target", testDNSHost, "-allow-targets", testDNSHost)
 	if res.exitCode != 0 {
 		t.Fatalf("-dev-ephemeral-key evaluation should succeed, got exit %d: %s", res.exitCode, res.stderr)
 	}
@@ -195,7 +195,7 @@ func TestMalformedTargetsRejected(t *testing.T) {
 }
 
 func TestDecisionAllowExitsZero(t *testing.T) {
-	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-record-type", "A")...)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-allow-targets", testDNSHost, "-record-type", "A")...)
 	if res.exitCode != 0 {
 		t.Fatalf("DECISION_ALLOW must exit 0, got %d: %s", res.exitCode, res.stderr)
 	}
@@ -208,7 +208,7 @@ func TestDecisionAllowExitsZero(t *testing.T) {
 }
 
 func TestDecisionAllowPortscanExitsZero(t *testing.T) {
-	res := runCLI(t, append(validBaseArgs(t), "-cap", "portscan", "-target", "10.0.0.1", "-ports", "80,443")...)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "portscan", "-target", "10.0.0.1", "-allow-targets", "10.0.0.1", "-ports", "80,443")...)
 	if res.exitCode != 0 {
 		t.Fatalf("portscan DECISION_ALLOW must exit 0, got %d: %s", res.exitCode, res.stderr)
 	}
@@ -227,8 +227,26 @@ func TestDecisionDenyExitsOne(t *testing.T) {
 	}
 }
 
+func TestTargetNotInAllowTargetsDenies(t *testing.T) {
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", "other.example.net", "-allow-targets", testDNSHost)...)
+	if res.exitCode != 1 {
+		t.Fatalf("target omitted from -allow-targets must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "decision=DECISION_DENY") {
+		t.Fatalf("expected DECISION_DENY for unlisted target, got: %s", res.stdout)
+	}
+
+	res = runCLI(t, append(validBaseArgs(t), "-cap", "http", "-target", "https://"+testDNSHost)...)
+	if res.exitCode != 1 {
+		t.Fatalf("http target with no -allow-targets must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "decision=DECISION_DENY") {
+		t.Fatalf("expected DECISION_DENY with no -allow-targets, got: %s", res.stdout)
+	}
+}
+
 func TestDecisionDeferExitsTwo(t *testing.T) {
-	res := runCLI(t, append(validBaseArgs(t), "-cap", "http", "-target", "https://"+testDNSHost, "-hitl", "http")...)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "http", "-target", "https://"+testDNSHost, "-allow-targets", testDNSHost, "-hitl", "http")...)
 	if res.exitCode != 2 {
 		t.Fatalf("DECISION_DEFER must exit 2, got %d", res.exitCode)
 	}
@@ -269,7 +287,7 @@ func TestRawSeedKeyFileAccepted(t *testing.T) {
 	if err := os.WriteFile(path, priv.Seed(), 0o600); err != nil {
 		t.Fatalf("write seed key: %v", err)
 	}
-	res := runCLI(t, "-key-file", path, "-issuer-key-id", testKeyID, "-cap", "dns", "-target", testDNSHost)
+	res := runCLI(t, "-key-file", path, "-issuer-key-id", testKeyID, "-cap", "dns", "-target", testDNSHost, "-allow-targets", testDNSHost)
 	if res.exitCode != 0 {
 		t.Fatalf("raw 32-byte seed key file must be accepted, got exit %d: %s", res.exitCode, res.stderr)
 	}
