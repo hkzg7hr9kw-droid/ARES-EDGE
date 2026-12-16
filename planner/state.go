@@ -123,4 +123,15 @@ func (s *DispatchState) KillDetail() string {
 	return s.killDetail
 }
 
+// RegisteredScopeID returns the ID of the registered scope without the
+// match check, for evidence attribution of kill frames that omit scope_id.
+func (s *DispatchState) RegisteredScopeID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.scope == nil {
+		return ""
+	}
+	return s.scope.GetScopeId()
+}
+
 var _ policy.StateProvider = (*DispatchState)(nil)

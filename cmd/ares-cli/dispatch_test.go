@@ -235,3 +235,39 @@ func TestDispatchTTLZeroRejected(t *testing.T) {
 		t.Fatalf("expected ttl error, got: %s", res.stderr)
 	}
 }
+
+func TestVerifyEvidenceRequiresDispatch(t *testing.T) {
+	keyPath, _ := genOperatorKeyPEM(t)
+	base := dispatchArgs(t, keyPath)
+	filtered := []string{}
+	for _, arg := range base {
+		if arg == "-dispatch" {
+			continue
+		}
+		filtered = append(filtered, arg)
+	}
+	res := runCLI(t, append(filtered, "-verify-evidence")...)
+	if res.exitCode != 1 {
+		t.Fatalf("-verify-evidence without -dispatch must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "-verify-evidence requires -dispatch") {
+		t.Fatalf("expected requires-dispatch error, got: %s", res.stderr)
+	}
+}
+
+func TestDispatchVerifyEvidenceSummaryPrinted(t *testing.T) {
+	keyPath, _ := genOperatorKeyPEM(t)
+	res := runCLI(t, append(dispatchArgs(t, keyPath), "-verify-evidence")...)
+	if res.exitCode != 1 {
+		t.Fatalf("dispatch to unreachable edge must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "evidence: records=") {
+		t.Fatalf("expected evidence summary on stdout, got: %s", res.stdout)
+	}
+	if !strings.Contains(res.stdout, "chain_valid=true") || !strings.Contains(res.stdout, "content_ok=") {
+		t.Fatalf("expected clean evidence summary, got: %s", res.stdout)
+	}
+	if !strings.Contains(res.stderr, "dispatch failed") {
+		t.Fatalf("expected dispatch failure on stderr, got: %s", res.stderr)
+	}
+}

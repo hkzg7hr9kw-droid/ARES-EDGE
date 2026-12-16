@@ -12,6 +12,7 @@ import (
 	"os"
 	"time"
 
+	"ares/evidence"
 	"ares/planner"
 	edgev1 "ares/proto/ares/edge/v1"
 )
@@ -85,6 +86,12 @@ func runDispatch(
 	allowedCaps, hitlCaps map[edgev1.Capability]bool,
 	scope *edgev1.SignedScope,
 ) int {
+	var chain *evidence.Chain
+	var recorder planner.EvidenceRecorder
+	if cfg.verifyEvidence {
+		chain = evidence.New(evidence.NewMemoryArtifactStore(), nil)
+		recorder = chain
+	}
 	state := planner.NewDispatchState(scope, allowedCaps, hitlCaps, nil)
 	dispatcher, err := planner.NewDispatcher(planner.Config{
 		ClientID:    cfg.pipeClientID,
@@ -94,6 +101,7 @@ func runDispatch(
 		CertPEM:     cfg.pipeCertPEM,
 		KeyPEM:      cfg.pipeKeyPEM,
 		BackoffBase: 200 * time.Millisecond,
+		Recorder:    recorder,
 	}, state)
 	if err != nil {
 		fmt.Fprintf(stderr, "ares-cli: dispatch setup failed: %v\n", err)
@@ -103,6 +111,24 @@ func runDispatch(
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.dispatchTTL+dispatchConnectTimeout)
 	defer cancel()
 	dispatcher.Start(ctx)
+
+	exitCode := dispatchIntent(cfg, dispatcher, stdout, stderr, intent, prior, scope)
+	if chain != nil && !evidenceRunClean(dispatcher, chain, stdout, stderr) {
+		return exitDeny
+	}
+	return exitCode
+}
+
+func dispatchIntent(
+	cfg *config,
+	dispatcher *planner.Dispatcher,
+	stdout, stderr io.Writer,
+	intent *edgev1.Intent,
+	prior *edgev1.PolicyDecision,
+	scope *edgev1.SignedScope,
+) int {
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.dispatchTTL+dispatchConnectTimeout)
+	defer cancel()
 
 	final, err := dispatcher.Dispatch(ctx, intent, prior, cfg.dispatchTTL)
 	if err != nil {
@@ -116,4 +142,28 @@ func runDispatch(
 		return exitAllow
 	}
 	return exitDeny
+}
+
+// evidenceRunClean verifies the run's evidence chain fail-closed: exit
+// override to 1 unless the chain is valid, every entry's vault artifact
+// matches its content_sha256, and no kill event went unrecorded.
+func evidenceRunClean(dispatcher *planner.Dispatcher, chain *evidence.Chain, stdout, stderr io.Writer) bool {
+	report := chain.Verify(context.Background())
+	entries := report.Entries
+	contentOK := 0
+	for _, entry := range entries {
+		if entry.ContentOK {
+			contentOK++
+		}
+	}
+	fmt.Fprintf(stdout, "evidence: records=%d chain_valid=%t broken_at=%d content_ok=%d/%d\n",
+		len(entries), report.ChainValid, report.BrokenAt, contentOK, len(entries))
+	if !report.ChainValid || contentOK != len(entries) || dispatcher.EvidenceDegraded() {
+		if reason := dispatcher.EvidenceDegradedReason(); reason != nil {
+			fmt.Fprintf(stderr, "ares-cli: evidence degraded: %v\n", reason)
+		}
+		fmt.Fprintln(stderr, "ares-cli: evidence verification failed; dispatch run not clean")
+		return false
+	}
+	return true
 }
