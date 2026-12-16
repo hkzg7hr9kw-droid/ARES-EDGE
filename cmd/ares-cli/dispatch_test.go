@@ -271,3 +271,66 @@ func TestDispatchVerifyEvidenceSummaryPrinted(t *testing.T) {
 		t.Fatalf("expected dispatch failure on stderr, got: %s", res.stderr)
 	}
 }
+
+func TestEvidenceDirRequiresDispatchAndVerify(t *testing.T) {
+	keyPath, _ := genOperatorKeyPEM(t)
+	base := dispatchArgs(t, keyPath)
+	filtered := []string{}
+	for _, arg := range base {
+		if arg == "-verify-evidence" || arg == "-dispatch" {
+			continue
+		}
+		filtered = append(filtered, arg)
+	}
+	res := runCLI(t, append(filtered, "-evidence-dir", t.TempDir())...)
+	if res.exitCode != 1 {
+		t.Fatalf("-evidence-dir without -dispatch/-verify-evidence must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "-evidence-dir requires -dispatch and -verify-evidence") {
+		t.Fatalf("expected evidence-dir requirement error, got: %s", res.stderr)
+	}
+}
+
+func TestEvidenceDirPersistsLogAndArtifactsAcrossRuns(t *testing.T) {
+	keyPath, _ := genOperatorKeyPEM(t)
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "evidence.log")
+
+	res := runCLI(t, append(dispatchArgs(t, keyPath), "-verify-evidence", "-evidence-dir", dir)...)
+	if res.exitCode != 1 {
+		t.Fatalf("dispatch to unreachable edge must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "evidence: records=1") {
+		t.Fatalf("first run must record one outcome, got: %s", res.stdout)
+	}
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("evidence.log must exist after run 1: %v", err)
+	}
+	firstLines := strings.Count(string(logBytes), "\n")
+	if firstLines != 1 {
+		t.Fatalf("expected 1 JSONL line after run 1, got %d", firstLines)
+	}
+	artifacts, err := os.ReadDir(filepath.Join(dir, "artifacts"))
+	if err != nil || len(artifacts) != 1 {
+		t.Fatalf("expected 1 artifact file after run 1, err=%v", err)
+	}
+
+	res = runCLI(t, append(dispatchArgs(t, keyPath), "-verify-evidence", "-evidence-dir", dir)...)
+	if res.exitCode != 1 {
+		t.Fatalf("second run must exit 1, got %d", res.exitCode)
+	}
+	logBytes, err = os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("evidence.log must exist after run 2: %v", err)
+	}
+	if lines := strings.Count(string(logBytes), "\n"); lines != 2 {
+		t.Fatalf("expected 2 JSONL lines after run 2 (resumed chain), got %d", lines)
+	}
+	if !strings.Contains(res.stdout, "evidence: records=2") {
+		t.Fatalf("second run summary must cover the resumed chain, got: %s", res.stdout)
+	}
+	if !strings.Contains(res.stdout, "chain_valid=true") || !strings.Contains(res.stdout, "content_ok=2/2") {
+		t.Fatalf("resumed chain must verify across the restart boundary, got: %s", res.stdout)
+	}
+}

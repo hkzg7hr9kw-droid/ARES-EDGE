@@ -21,6 +21,7 @@ type Chain struct {
 	mu      sync.Mutex
 	store   ArtifactStore
 	now     func() time.Time
+	log     RecordLog
 	records []*edgev1.EvidenceRecord
 	byID    map[string]struct{}
 }
@@ -28,15 +29,23 @@ type Chain struct {
 // New builds an Evidence Broker chain over store. now may be nil for the
 // UTC wall clock.
 func New(store ArtifactStore, now func() time.Time) *Chain {
+	return NewWithLog(store, now, nil)
+}
+
+// NewWithLog builds a chain that additionally persists every ingested
+// record to log after the vault Put succeeds. A failing Append fails the
+// ingest closed without mutating the chain.
+func NewWithLog(store ArtifactStore, now func() time.Time, log RecordLog) *Chain {
 	if now == nil {
 		now = time.Now
 	}
-	return &Chain{store: store, now: now, byID: make(map[string]struct{})}
+	return &Chain{store: store, now: now, log: log, byID: make(map[string]struct{})}
 }
 
 // Ingest validates, hashes, links, stores the artifact bytes in the vault,
-// and only then appends the record and advances the chain head. A failed
-// vault write leaves the chain untouched (fail closed); caller-supplied
+// optionally appends the stored record to the disk log, and only then
+// appends the record and advances the chain head. A failed vault write or
+// log append leaves the chain untouched (fail closed); caller-supplied
 // record_hash, previous_record_hash, and content_sha256 are never trusted.
 func (c *Chain) Ingest(ctx context.Context, rec *edgev1.EvidenceRecord, content []byte) (*edgev1.EvidenceRecord, error) {
 	if rec == nil {
@@ -82,6 +91,12 @@ func (c *Chain) Ingest(ctx context.Context, rec *edgev1.EvidenceRecord, content 
 
 	if err := c.store.Put(ctx, stored.GetRecordId(), content); err != nil {
 		return nil, fmt.Errorf("%w: vault write failed, chain head untouched: %w", ErrIngestRejected, err)
+	}
+
+	if c.log != nil {
+		if err := c.log.Append(stored); err != nil {
+			return nil, fmt.Errorf("%w: log append failed, chain head untouched: %w", ErrIngestRejected, err)
+		}
 	}
 
 	c.records = append(c.records, stored)

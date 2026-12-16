@@ -144,7 +144,7 @@ func (d *Dispatcher) recordDispatchOutcome(ctx context.Context, intent *edgev1.I
 		return fmt.Errorf("planner: encode dispatch outcome artifact: %w", err)
 	}
 	rec := &edgev1.EvidenceRecord{
-		RecordId:       fmt.Sprintf("dispatch-%s-%d", intent.GetIntentId(), recordIDSeq.Add(1)),
+		RecordId:       fmt.Sprintf("dispatch-%s-%d-%d", intent.GetIntentId(), time.Now().UTC().UnixNano(), recordIDSeq.Add(1)),
 		RecordedAtUnix: payload.RecordedAtUnix,
 		ScopeId:        payload.ScopeID,
 		Capability:     intent.GetCapability(),
@@ -186,7 +186,7 @@ func (d *Dispatcher) recordEmergencyKill(kill *edgev1.EmergencyKill) {
 		return
 	}
 	rec := &edgev1.EvidenceRecord{
-		RecordId:       fmt.Sprintf("kill-%s-%d", kill.GetReason().String(), recordIDSeq.Add(1)),
+		RecordId:       fmt.Sprintf("kill-%s-%d-%d", kill.GetReason().String(), time.Now().UTC().UnixNano(), recordIDSeq.Add(1)),
 		RecordedAtUnix: payload.RecordedAtUnix,
 		ScopeId:        scopeID,
 		Capability:     capability,

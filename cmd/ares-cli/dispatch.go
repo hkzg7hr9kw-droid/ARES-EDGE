@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"time"
 
 	"ares/evidence"
@@ -89,7 +90,17 @@ func runDispatch(
 	var chain *evidence.Chain
 	var recorder planner.EvidenceRecorder
 	if cfg.verifyEvidence {
-		chain = evidence.New(evidence.NewMemoryArtifactStore(), nil)
+		if cfg.evidenceDir != "" {
+			persisted, err := openDiskEvidence(cfg.evidenceDir)
+			if err != nil {
+				fmt.Fprintf(stderr, "ares-cli: evidence persistence failed: %v\n", err)
+				return exitDeny
+			}
+			defer persisted.close()
+			chain = persisted.chain
+		} else {
+			chain = evidence.New(evidence.NewMemoryArtifactStore(), nil)
+		}
 		recorder = chain
 	}
 	state := planner.NewDispatchState(scope, allowedCaps, hitlCaps, nil)
@@ -117,6 +128,40 @@ func runDispatch(
 		return exitDeny
 	}
 	return exitCode
+}
+
+// diskEvidence bundles the on-disk vault and JSONL log for one dispatch
+// run, resuming from any existing log so forensic records survive process
+// exit.
+type diskEvidence struct {
+	chain *evidence.Chain
+	log   *evidence.JSONLLog
+}
+
+func openDiskEvidence(dir string) (*diskEvidence, error) {
+	store, err := evidence.NewFileArtifactStore(filepath.Join(dir, "artifacts"))
+	if err != nil {
+		return nil, err
+	}
+	logPath := filepath.Join(dir, "evidence.log")
+	records, err := evidence.LoadRecords(logPath)
+	if err != nil {
+		return nil, err
+	}
+	log, err := evidence.OpenJSONLLog(logPath)
+	if err != nil {
+		return nil, err
+	}
+	chain, err := evidence.LoadChain(store, nil, log, records)
+	if err != nil {
+		log.Close()
+		return nil, err
+	}
+	return &diskEvidence{chain: chain, log: log}, nil
+}
+
+func (d *diskEvidence) close() {
+	_ = d.log.Close()
 }
 
 func dispatchIntent(
