@@ -84,6 +84,7 @@ type config struct {
 	pipeKeyFile           string
 	pipeClientID          string
 	dispatchTTL           time.Duration
+	verifyEvidence        bool
 	pipeCAPEM             []byte
 	pipeCertPEM           []byte
 	pipeKeyPEM            []byte
@@ -136,6 +137,7 @@ func parseConfig(args []string, stderr io.Writer) (*config, map[string]bool, err
 	fs.StringVar(&cfg.pipeKeyFile, "pipe-key-file", "", "path to the planner client TLS key PEM; must differ from -key-file (required in -dispatch mode)")
 	fs.StringVar(&cfg.pipeClientID, "pipe-client-id", "", "planner client identity for the pipe handshake (required in -dispatch mode)")
 	fs.DurationVar(&cfg.dispatchTTL, "dispatch-ttl", 30*time.Second, "intent dispatch TTL; capped by the signed scope's UTC expiry (must be > 0)")
+	fs.BoolVar(&cfg.verifyEvidence, "verify-evidence", false, "record dispatch outcomes and EmergencyKill events into an in-memory evidence chain and verify it fail-closed at end of run (requires -dispatch)")
 	if err := fs.Parse(args); err != nil {
 		return nil, nil, err
 	}
@@ -216,6 +218,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitDeny
 	}
 
+	if cfg.verifyEvidence && !cfg.dispatch {
+		fmt.Fprintln(stderr, "ares-cli: -verify-evidence requires -dispatch")
+		return exitDeny
+	}
 	if cfg.dispatch {
 		if err := validateDispatchConfig(cfg, pub); err != nil {
 			fmt.Fprintf(stderr, "ares-cli: %v\n", err)

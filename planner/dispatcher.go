@@ -36,6 +36,10 @@ type Config struct {
 	KeyPEM  []byte
 	// BackoffBase overrides the reconnect backoff base (0 = 1s).
 	BackoffBase time.Duration
+	// Recorder receives one evidence record per dispatch outcome and per
+	// EmergencyKill. It is optional; nil disables evidence recording.
+	// *evidence.Chain from the composition root satisfies the interface.
+	Recorder EvidenceRecorder
 }
 
 // Dispatcher composes the planner dispatch pipeline over the frozen
@@ -46,14 +50,19 @@ type Dispatcher struct {
 	client    *pipe.TransportClient
 	state     *DispatchState
 	broker    *broker.Broker
+	recorder  EvidenceRecorder
 	session   *pipe.ClientSession
 	outbound  chan *edgev1.PipeDataFrame
 	decisions chan *edgev1.PipeDataFrame
 
-	mu        sync.Mutex
-	connected bool
-	startOnce sync.Once
-	started   chan struct{}
+	mu                     sync.Mutex
+	connected              bool
+	startOnce              sync.Once
+	started                chan struct{}
+	clientIDValue          string
+	evidenceDegraded       bool
+	evidenceDegradedReason error
+	active                 *activeDispatch
 }
 
 // NewDispatcher builds a Dispatcher dialing serverAddr with real mTLS.
@@ -86,6 +95,8 @@ func newDispatcherWithClient(cfg Config, state *DispatchState, client *pipe.Tran
 		decisions: make(chan *edgev1.PipeDataFrame, 16),
 		started:   make(chan struct{}),
 	}
+	d.recorder = cfg.Recorder
+	d.clientIDValue = cfg.ClientID
 	if cfg.BackoffBase > 0 {
 		client.BackoffBase = cfg.BackoffBase
 	}
@@ -101,6 +112,7 @@ func newDispatcherWithClient(cfg Config, state *DispatchState, client *pipe.Tran
 	client.OnControl = func(frame *edgev1.PipeControlFrame) {
 		if kill := frame.GetKill(); kill != nil {
 			state.Kill(kill.GetDetail())
+			d.recordEmergencyKill(kill)
 		}
 	}
 	d.client = client
@@ -196,16 +208,27 @@ func (d *Dispatcher) emit(ctx context.Context, intent *edgev1.Intent, prior *edg
 // return-path PolicyDecision. Any denial or transport failure releases the
 // lease and fails closed.
 func (d *Dispatcher) Dispatch(ctx context.Context, intent *edgev1.Intent, prior *edgev1.PolicyDecision, ttl time.Duration) (*edgev1.PolicyDecision, error) {
+	d.setActiveDispatch(intent)
+	defer d.clearActiveDispatch()
 	lease, deny, err := d.broker.Dispatch(ctx, intent, prior, ttl)
 	if err != nil {
+		if rerr := d.recordDispatchOutcome(ctx, intent, "broker_deny", deny, ttl); rerr != nil {
+			return nil, fmt.Errorf("planner: %w", rerr)
+		}
 		return deny, fmt.Errorf("planner: %w", err)
 	}
 	if err := d.broker.AuthorizeExecution(lease); err != nil {
 		lease.Release()
+		if rerr := d.recordDispatchOutcome(ctx, intent, "authorize_failed", nil, ttl); rerr != nil {
+			return nil, fmt.Errorf("planner: %w", rerr)
+		}
 		return nil, fmt.Errorf("planner: %w", err)
 	}
 	if err := d.emit(ctx, intent, prior); err != nil {
 		lease.Release()
+		if rerr := d.recordDispatchOutcome(ctx, intent, "emit_failed", nil, ttl); rerr != nil {
+			return nil, fmt.Errorf("planner: %w", rerr)
+		}
 		return nil, err
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, decisionWait)
@@ -213,9 +236,20 @@ func (d *Dispatcher) Dispatch(ctx context.Context, intent *edgev1.Intent, prior 
 	select {
 	case frame := <-d.decisions:
 		lease.Release()
-		return frame.GetDecision(), nil
+		decision := frame.GetDecision()
+		if rerr := d.recordDispatchOutcome(ctx, intent, "edge_decision", decision, ttl); rerr != nil {
+			return nil, fmt.Errorf("planner: %w", rerr)
+		}
+		return decision, nil
 	case <-waitCtx.Done():
 		lease.Release()
+		outcome := "timeout"
+		if ctx.Err() != nil {
+			outcome = "cancelled"
+		}
+		if rerr := d.recordDispatchOutcome(ctx, intent, outcome, nil, ttl); rerr != nil {
+			return nil, fmt.Errorf("planner: %w", rerr)
+		}
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("planner: dispatch cancelled awaiting edge decision: %w", ctx.Err())
 		}
