@@ -18,7 +18,13 @@ import (
 	edgev1 "ares/proto/ares/edge/v1"
 )
 
-const dispatchConnectTimeout = 30 * time.Second
+const (
+	dispatchConnectTimeout = 30 * time.Second
+	// dispatchConnectWait bounds the pre-dispatch wait for the async mTLS
+	// session: long enough for any reachable Edge, short enough that an
+	// unreachable endpoint fails closed without stalling the run.
+	dispatchConnectWait = 5 * time.Second
+)
 
 func validateDispatchConfig(cfg *config, operatorPub ed25519.PublicKey) error {
 	if !cfg.reverify {
@@ -122,6 +128,12 @@ func runDispatch(
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.dispatchTTL+dispatchConnectTimeout)
 	defer cancel()
 	dispatcher.Start(ctx)
+	waitCtx, waitCancel := context.WithTimeout(ctx, dispatchConnectWait)
+	waitErr := dispatcher.WaitConnected(waitCtx)
+	waitCancel()
+	if waitErr != nil {
+		fmt.Fprintf(stderr, "ares-cli: pipe session not ready after %s; dispatch will fail closed if it never connects\n", dispatchConnectWait)
+	}
 
 	exitCode := dispatchIntent(cfg, dispatcher, stdout, stderr, intent, prior, scope)
 	if chain != nil && !evidenceRunClean(dispatcher, chain, stdout, stderr) {

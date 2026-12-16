@@ -320,3 +320,61 @@ func TestFrozenGatesDropReplayAndStaleEpoch(t *testing.T) {
 		t.Fatalf("exactly one frame may be admitted, got %d", admitted)
 	}
 }
+
+func TestWaitConnectedReturnsOnceSessionIsLive(t *testing.T) {
+	caPEM, caKey := newCA(t)
+	fixture := makeIntentFixture(t, 10)
+	edge := newTestEdge("ares-edge-wait")
+	state := NewDispatchState(fixture.scope, allowCaps(), map[edgev1.Capability]bool{}, nil)
+	env := startPlannerEnv(t, caPEM, caKey, edge, state)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := env.dispatcher.WaitConnected(ctx); err != nil {
+		t.Fatalf("WaitConnected must return nil once the bufconn session is live: %v", err)
+	}
+}
+
+func TestWaitConnectedTimesOutWhenEdgeIsUnreachable(t *testing.T) {
+	fixture := makeIntentFixture(t, 10)
+	state := NewDispatchState(fixture.scope, allowCaps(), map[edgev1.Capability]bool{}, nil)
+	caPEM, caKey := newCA(t)
+	serverCert, serverKey := generateTestCert(t, caPEM, caKey, true)
+	serverProvider, err := pipe.NewCertProvider(serverCert, serverKey)
+	if err != nil {
+		t.Fatalf("NewCertProvider(server): %v", err)
+	}
+	serverTLS, err := pipe.NewMTLSConfig(true, caPEM, serverProvider)
+	if err != nil {
+		t.Fatalf("NewMTLSConfig(server): %v", err)
+	}
+	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLS)))
+	edgev1.RegisterPipeTransportServer(grpcServer, newTestEdge("ares-edge-unreachable"))
+	lis := bufconn.Listen(1024 * 1024)
+	t.Cleanup(grpcServer.Stop)
+
+	clientCert, clientKey := generateTestCert(t, caPEM, caKey, false)
+	clientProvider, err := pipe.NewCertProvider(clientCert, clientKey)
+	if err != nil {
+		t.Fatalf("NewCertProvider(client): %v", err)
+	}
+	clientTLS, err := pipe.NewMTLSConfig(false, caPEM, clientProvider)
+	if err != nil {
+		t.Fatalf("NewMTLSConfig(client): %v", err)
+	}
+	clientTLS.ServerName = "localhost"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dispatcher := NewDispatcherWithDialer(bufconnDialer(t, lis, clientTLS), clientTLS, Config{
+		ClientID:    "planner-wait-timeout",
+		BackoffBase: 20 * time.Millisecond,
+	}, state)
+	dispatcher.Start(ctx)
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer waitCancel()
+	if err := dispatcher.WaitConnected(waitCtx); err == nil {
+		t.Fatal("WaitConnected must fail closed when no edge ever accepts the connection")
+	}
+}
