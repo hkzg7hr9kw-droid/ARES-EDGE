@@ -179,6 +179,27 @@ func (d *Dispatcher) connectedNow() bool {
 	return d.connected
 }
 
+// WaitConnected blocks until the pipe session's current connection attempt
+// has completed (mTLS handshake committed and both streams live) or ctx is
+// done. Single-shot callers such as cmd/ares-cli -dispatch must call it
+// after Start: the connection is established asynchronously, and an
+// immediate Dispatch would otherwise always lose that race and fail closed
+// with "pipe session not connected".
+func (d *Dispatcher) WaitConnected(ctx context.Context) error {
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if d.connectedNow() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("planner: pipe session did not connect before deadline: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
 // emit frames the intent under the session's current epoch and sequence
 // only while the connection is live; otherwise it fails closed.
 func (d *Dispatcher) emit(ctx context.Context, intent *edgev1.Intent, prior *edgev1.PolicyDecision) error {
