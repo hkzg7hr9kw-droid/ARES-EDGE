@@ -373,6 +373,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "ares-cli: HITL approval verification failed: %v\n", err)
 			return exitDeny
 		}
+		if bytes.Equal([]byte(accPub), []byte(pub)) {
+			fmt.Fprintln(stderr, "ares-cli: -hitl-pubkey-file must not equal the operator scope-signing key (key confusion)")
+			return exitDeny
+		}
 		if err := verifyHITLApproval(artifact, accPub, now.Unix(), intentID, scopeID, cap, executionID); err != nil {
 			fmt.Fprintf(stderr, "ares-cli: HITL approval verification failed: %v\n", err)
 			return exitDeny
