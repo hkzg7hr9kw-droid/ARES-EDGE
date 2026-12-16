@@ -515,3 +515,128 @@ func TestProfileDeduplicates(t *testing.T) {
 		t.Fatalf("expected DECISION_ALLOW with deduplicated profile, got: %s", res.stdout)
 	}
 }
+
+func TestCleanAllowPassesReverify(t *testing.T) {
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", dnsProfile(t), "-reverify")...)
+	if res.exitCode != 0 {
+		t.Fatalf("clean ALLOW must pass Reverify with exit 0, got %d: %s", res.exitCode, res.stderr)
+	}
+	if !strings.Contains(res.stdout, "decision=DECISION_ALLOW") {
+		t.Fatalf("expected initial DECISION_ALLOW in output, got: %s", res.stdout)
+	}
+	if !strings.Contains(res.stdout, "pre-dispatch re-verification decision=DECISION_ALLOW") {
+		t.Fatalf("expected pre-dispatch re-verification ALLOW in output, got: %s", res.stdout)
+	}
+}
+
+func TestDeferBlockedAtReverify(t *testing.T) {
+	httpProfile := writeProfile(t, `{"authorized_targets": ["example.com"], "allowed_capabilities": ["http"]}`)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "http", "-target", "https://"+testDNSHost, "-hitl", "http", "-config", httpProfile, "-reverify")...)
+	if res.exitCode != 2 {
+		t.Fatalf("initial DEFER must keep exit 2 even with -reverify, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "decision=DECISION_DEFER") {
+		t.Fatalf("expected initial DECISION_DEFER in output, got: %s", res.stdout)
+	}
+	if !strings.Contains(res.stdout, "pre-dispatch re-verification decision=DECISION_DENY") {
+		t.Fatalf("expected Reverify to deny the DEFER prior, got: %s", res.stdout)
+	}
+	if strings.Contains(res.stdout, "pre-dispatch re-verification decision=DECISION_ALLOW") {
+		t.Fatalf("DEFER must never pass pre-dispatch, got: %s", res.stdout)
+	}
+	if !strings.Contains(res.stdout, deferLabel) {
+		t.Fatalf("expected HITL blocked label in output, got: %s", res.stdout)
+	}
+}
+
+func TestReverifyDenyPriorExitsOne(t *testing.T) {
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-exclude-targets", testDNSHost, "-config", dnsProfile(t), "-reverify")...)
+	if res.exitCode != 1 {
+		t.Fatalf("initial DENY with -reverify must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "pre-dispatch re-verification decision=DECISION_DENY") {
+		t.Fatalf("expected Reverify denial of non-ALLOW prior, got: %s", res.stdout)
+	}
+}
+
+func TestSimulateRevokedDenies(t *testing.T) {
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", dnsProfile(t), "-reverify", "-simulate-revoked")...)
+	if res.exitCode != 1 {
+		t.Fatalf("-simulate-revoked must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "pre-dispatch re-verification decision=DECISION_DENY") {
+		t.Fatalf("expected pre-dispatch DENY, got: %s", res.stdout)
+	}
+	if !strings.Contains(res.stdout, "revoked") {
+		t.Fatalf("expected revocation reason, got: %s", res.stdout)
+	}
+}
+
+func TestSimulateUnhealthyDenies(t *testing.T) {
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", dnsProfile(t), "-reverify", "-simulate-unhealthy")...)
+	if res.exitCode != 1 {
+		t.Fatalf("-simulate-unhealthy must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "pre-dispatch re-verification decision=DECISION_DENY") {
+		t.Fatalf("expected pre-dispatch DENY, got: %s", res.stdout)
+	}
+	if !strings.Contains(res.stdout, "healthy dispatch state") {
+		t.Fatalf("expected unhealthy-system reason, got: %s", res.stdout)
+	}
+}
+
+func TestSimulateDispatchDelayExpiryDenies(t *testing.T) {
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-ttl-seconds", "1", "-config", dnsProfile(t), "-reverify", "-simulate-dispatch-delay", "2s")...)
+	if res.exitCode != 1 {
+		t.Fatalf("dispatch delay pushing past expiry must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "pre-dispatch re-verification decision=DECISION_DENY") {
+		t.Fatalf("expected pre-dispatch DENY, got: %s", res.stdout)
+	}
+	if !strings.Contains(res.stdout, "expired") {
+		t.Fatalf("expected expiry reason, got: %s", res.stdout)
+	}
+}
+
+func TestSimulateScopeRotatedDenies(t *testing.T) {
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", dnsProfile(t), "-reverify", "-simulate-scope-rotated")...)
+	if res.exitCode != 1 {
+		t.Fatalf("-simulate-scope-rotated must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "pre-dispatch re-verification decision=DECISION_DENY") {
+		t.Fatalf("expected pre-dispatch DENY, got: %s", res.stdout)
+	}
+	if !strings.Contains(res.stdout, "rotated") {
+		t.Fatalf("expected rotation reason, got: %s", res.stdout)
+	}
+}
+
+func TestSimulationFlagsRequireReverify(t *testing.T) {
+	cases := [][]string{
+		{"-simulate-revoked"},
+		{"-simulate-unhealthy"},
+		{"-simulate-dispatch-delay", "1s"},
+		{"-simulate-scope-rotated"},
+	}
+	for _, sim := range cases {
+		args := append([]string{}, sim...)
+		args = append(args, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", dnsProfile(t))...)
+		res := runCLI(t, args...)
+		if res.exitCode == 0 {
+			t.Fatalf("simulation flags %v without -reverify must be rejected, got exit %d", sim, res.exitCode)
+		}
+		if !strings.Contains(res.stderr, "require -reverify") {
+			t.Fatalf("expected require-reverify error for %v, got: %s", sim, res.stderr)
+		}
+	}
+}
+
+func TestNegativeDispatchDelayRejected(t *testing.T) {
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", dnsProfile(t), "-reverify", "-simulate-dispatch-delay", "-1s")...)
+	if res.exitCode == 0 {
+		t.Fatalf("negative -simulate-dispatch-delay must be rejected, got exit %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "-simulate-dispatch-delay must be >= 0") {
+		t.Fatalf("expected negative-delay error, got: %s", res.stderr)
+	}
+}

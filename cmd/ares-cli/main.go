@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -23,7 +24,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	"ares/policy"
 	edgev1 "ares/proto/ares/edge/v1"
@@ -48,18 +52,23 @@ func main() {
 }
 
 type config struct {
-	configFile      string
-	keyFile         string
-	issuerKeyID     string
-	devEphemeralKey bool
-	capName         string
-	hitlRaw         string
-	portsRaw        string
-	target          string
-	allowRaw        string
-	excludeRaw      string
-	recordType      string
-	ttlSeconds      int
+	configFile            string
+	keyFile               string
+	issuerKeyID           string
+	devEphemeralKey       bool
+	capName               string
+	hitlRaw               string
+	portsRaw              string
+	target                string
+	allowRaw              string
+	excludeRaw            string
+	recordType            string
+	ttlSeconds            int
+	reverify              bool
+	simulateRevoked       bool
+	simulateUnhealthy     bool
+	simulateDispatchDelay time.Duration
+	simulateScopeRotated  bool
 }
 
 type jsonProfile struct {
@@ -90,6 +99,11 @@ func parseConfig(args []string, stderr io.Writer) (*config, map[string]bool, err
 	fs.StringVar(&cfg.excludeRaw, "exclude-targets", "", "comma-separated targets excluded from the scope (exclusions win)")
 	fs.StringVar(&cfg.recordType, "record-type", "A", "DNS record type (used with -cap dns)")
 	fs.IntVar(&cfg.ttlSeconds, "ttl-seconds", 3600, "signed scope validity window in seconds (must be > 0)")
+	fs.BoolVar(&cfg.reverify, "reverify", false, "run pre-dispatch TOCTOU re-verification after initial evaluation")
+	fs.BoolVar(&cfg.simulateRevoked, "simulate-revoked", false, "mark the scope revoked before dispatch (requires -reverify)")
+	fs.BoolVar(&cfg.simulateUnhealthy, "simulate-unhealthy", false, "report an unhealthy system before dispatch (requires -reverify)")
+	fs.DurationVar(&cfg.simulateDispatchDelay, "simulate-dispatch-delay", 0, "advance dispatch time by this duration before re-verification, >= 0 (requires -reverify)")
+	fs.BoolVar(&cfg.simulateScopeRotated, "simulate-scope-rotated", false, "amend the current scope so it differs at re-verification (requires -reverify)")
 	if err := fs.Parse(args); err != nil {
 		return nil, nil, err
 	}
@@ -136,6 +150,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if prof == nil {
 		prof = &jsonProfile{}
+	}
+
+	if cfg.simulateDispatchDelay < 0 {
+		fmt.Fprintln(stderr, "ares-cli: -simulate-dispatch-delay must be >= 0")
+		return exitDeny
+	}
+	if !cfg.reverify && (cfg.simulateRevoked || cfg.simulateUnhealthy || cfg.simulateDispatchDelay != 0 || cfg.simulateScopeRotated) {
+		fmt.Fprintln(stderr, "ares-cli: -simulate-* flags require -reverify")
+		return exitDeny
 	}
 
 	priv, err := resolvePrivateKey(cfg, stderr)
@@ -304,8 +327,32 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "scope_id=%s intent_id=%s execution_id=%s\n", scope.GetScopeId(), intentID, executionID)
 	fmt.Fprintf(stdout, "decision=%s reason=%q\n", decision.GetStatus().String(), decision.GetReason())
 
+	var reDecision *edgev1.PolicyDecision
+	if cfg.reverify {
+		state := &dispatchState{
+			scope:   scope,
+			revoked: cfg.simulateRevoked,
+			healthy: !cfg.simulateUnhealthy,
+			now:     uint64(now.Add(cfg.simulateDispatchDelay).Unix()),
+			allowed: allowedCaps,
+			hitl:    hitlCaps,
+			rotated: cfg.simulateScopeRotated,
+		}
+		checker := policy.NewPreDispatchChecker(state, ring)
+		reDecision = checker.Reverify(context.Background(), intent, decision, executionID)
+		fmt.Fprintf(stdout, "pre-dispatch re-verification decision=%s reason=%q\n", reDecision.GetStatus().String(), reDecision.GetReason())
+	}
+
 	switch decision.GetStatus() {
 	case edgev1.DecisionStatus_DECISION_ALLOW:
+		if cfg.reverify {
+			if reDecision.GetStatus() == edgev1.DecisionStatus_DECISION_ALLOW {
+				fmt.Fprintln(stdout, "Pre-dispatch TOCTOU re-verification ALLOW; dispatch state verified (execution remains outside this CLI)")
+				return exitAllow
+			}
+			fmt.Fprintln(stdout, "Pre-dispatch TOCTOU re-verification DENY; execution blocked")
+			return exitDeny
+		}
 		fmt.Fprintln(stdout, "Policy evaluation ALLOW (not execution-authorized; pre-dispatch TOCTOU check required)")
 		return exitAllow
 	case edgev1.DecisionStatus_DECISION_DENY:
@@ -318,6 +365,64 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Policy evaluation returned no decision; execution blocked")
 		return exitDeny
 	}
+}
+
+type dispatchState struct {
+	mu      sync.Mutex
+	scope   *edgev1.SignedScope
+	revoked bool
+	healthy bool
+	now     uint64
+	allowed map[edgev1.Capability]bool
+	hitl    map[edgev1.Capability]bool
+	rotated bool
+}
+
+func (s *dispatchState) CurrentScope(scopeID string) (*edgev1.SignedScope, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.scope == nil || s.scope.GetScopeId() != scopeID {
+		return nil, false
+	}
+	if s.rotated {
+		amended, ok := proto.Clone(s.scope).(*edgev1.SignedScope)
+		if !ok {
+			return nil, false
+		}
+		amended.MaxRequestsPerSec = amended.GetMaxRequestsPerSec() + 1
+		return amended, true
+	}
+	return s.scope, true
+}
+
+func (s *dispatchState) IsRevoked(scopeID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revoked
+}
+
+func (s *dispatchState) NowUTCUnix() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.now
+}
+
+func (s *dispatchState) SystemHealthy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.healthy
+}
+
+func (s *dispatchState) AllowedCapabilities() map[edgev1.Capability]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allowed
+}
+
+func (s *dispatchState) HITLCapabilities() map[edgev1.Capability]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hitl
 }
 
 func resolvePrivateKey(cfg *config, stderr io.Writer) (ed25519.PrivateKey, error) {
