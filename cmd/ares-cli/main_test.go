@@ -5,11 +5,13 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -638,5 +640,327 @@ func TestNegativeDispatchDelayRejected(t *testing.T) {
 	}
 	if !strings.Contains(res.stderr, "-simulate-dispatch-delay must be >= 0") {
 		t.Fatalf("expected negative-delay error, got: %s", res.stderr)
+	}
+}
+
+const (
+	accIntentID    = "intent-fixed-001"
+	accScopeID     = "scope-fixed-001"
+	accExecutionID = "exec-fixed-001"
+	accApproverID  = "acc-approver-001"
+)
+
+func httpHITLProfile(t *testing.T) string {
+	t.Helper()
+	return writeProfile(t, `{"authorized_targets": ["example.com"], "allowed_capabilities": ["http"], "hitl_capabilities": ["http"]}`)
+}
+
+func writeACCPubKey(t *testing.T, pub ed25519.PublicKey) string {
+	t.Helper()
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatalf("marshal ACC public key: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "acc-approver.pem")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+	if err := os.WriteFile(path, pemBytes, 0o600); err != nil {
+		t.Fatalf("write ACC public key: %v", err)
+	}
+	return path
+}
+
+func signedApproval(t *testing.T, priv ed25519.PrivateKey, mutate func(*hitlApproval)) *hitlApproval {
+	t.Helper()
+	approval := &hitlApproval{
+		ApprovalID:    "approval-001",
+		IntentID:      accIntentID,
+		ScopeID:       accScopeID,
+		Capability:    "http",
+		ExecutionID:   accExecutionID,
+		ApproverKeyID: accApproverID,
+		Approved:      true,
+		ExpiresAtUnix: time.Now().Add(time.Hour).Unix(),
+	}
+	if mutate != nil {
+		mutate(approval)
+	}
+	if err := signHITLApproval(priv, approval); err != nil {
+		t.Fatalf("sign approval: %v", err)
+	}
+	return approval
+}
+
+func approvalFile(t *testing.T, approval *hitlApproval) string {
+	t.Helper()
+	data, err := json.Marshal(approval)
+	if err != nil {
+		t.Fatalf("marshal approval: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "approval.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write approval: %v", err)
+	}
+	return path
+}
+
+func accBaseArgs(t *testing.T) []string {
+	t.Helper()
+	return append(validBaseArgs(t),
+		"-cap", "http", "-target", "https://"+testDNSHost, "-config", httpHITLProfile(t),
+		"-intent-id", accIntentID, "-scope-id", accScopeID, "-execution-id", accExecutionID)
+}
+
+func TestDeferWithoutApprovalExitsTwo(t *testing.T) {
+	res := runCLI(t, accBaseArgs(t)...)
+	if res.exitCode != 2 {
+		t.Fatalf("DEFER without -hitl-approval must stay exit 2, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "decision=DECISION_DEFER") {
+		t.Fatalf("expected DECISION_DEFER, got: %s", res.stdout)
+	}
+	if strings.Contains(res.stdout, "HITL approval verified") {
+		t.Fatalf("no approval should be verified, got: %s", res.stdout)
+	}
+}
+
+func TestDeferWithValidApprovalExitsZero(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ACC key: %v", err)
+	}
+	args := append(accBaseArgs(t),
+		"-hitl-approval", approvalFile(t, signedApproval(t, priv, nil)),
+		"-hitl-pubkey-file", writeACCPubKey(t, priv.Public().(ed25519.PublicKey)))
+
+	res := runCLI(t, args...)
+	if res.exitCode != 0 {
+		t.Fatalf("valid ARES-ACC approval must satisfy HITL (exit 0), got %d: %s", res.exitCode, res.stderr)
+	}
+	if !strings.Contains(res.stdout, "HITL approval verified") {
+		t.Fatalf("expected approval verification line, got: %s", res.stdout)
+	}
+	if !strings.Contains(res.stdout, "post-approval decision=DECISION_ALLOW") {
+		t.Fatalf("expected post-approval ALLOW, got: %s", res.stdout)
+	}
+
+	res = runCLI(t, append(args, "-reverify")...)
+	if res.exitCode != 0 {
+		t.Fatalf("approved DEFER must pass Reverify (exit 0), got %d: %s", res.exitCode, res.stderr)
+	}
+	if !strings.Contains(res.stdout, "pre-dispatch re-verification decision=DECISION_ALLOW") {
+		t.Fatalf("expected re-verification ALLOW, got: %s", res.stdout)
+	}
+}
+
+func TestApprovedDeferStillBlockedBySimulations(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ACC key: %v", err)
+	}
+	base := append(accBaseArgs(t),
+		"-hitl-approval", approvalFile(t, signedApproval(t, priv, nil)),
+		"-hitl-pubkey-file", writeACCPubKey(t, priv.Public().(ed25519.PublicKey)),
+		"-reverify")
+
+	res := runCLI(t, append(append([]string{}, base...), "-simulate-revoked")...)
+	if res.exitCode != 1 {
+		t.Fatalf("approved DEFER with -simulate-revoked must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "revoked") {
+		t.Fatalf("expected revocation reason, got: %s", res.stdout)
+	}
+
+	res = runCLI(t, append(append([]string{}, base...), "-simulate-unhealthy")...)
+	if res.exitCode != 1 {
+		t.Fatalf("approved DEFER with -simulate-unhealthy must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "healthy dispatch state") {
+		t.Fatalf("expected unhealthy reason, got: %s", res.stdout)
+	}
+}
+
+func TestTamperedApprovalSignatureExitsOne(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ACC key: %v", err)
+	}
+	approval := signedApproval(t, priv, nil)
+	approval.Signature[1] ^= 0xFF
+	res := runCLI(t, append(accBaseArgs(t),
+		"-hitl-approval", approvalFile(t, approval),
+		"-hitl-pubkey-file", writeACCPubKey(t, priv.Public().(ed25519.PublicKey)))...)
+	if res.exitCode != 1 {
+		t.Fatalf("tampered approval signature must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "signature verification failed") {
+		t.Fatalf("expected signature failure, got: %s", res.stderr)
+	}
+}
+
+func TestWrongApproverKeyExitsOne(t *testing.T) {
+	_, signerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate signer key: %v", err)
+	}
+	_, otherPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate other key: %v", err)
+	}
+	res := runCLI(t, append(accBaseArgs(t),
+		"-hitl-approval", approvalFile(t, signedApproval(t, signerPriv, nil)),
+		"-hitl-pubkey-file", writeACCPubKey(t, otherPriv.Public().(ed25519.PublicKey)))...)
+	if res.exitCode != 1 {
+		t.Fatalf("approval signed by an unknown key must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "signature verification failed") {
+		t.Fatalf("expected signature failure, got: %s", res.stderr)
+	}
+}
+
+func TestExpiredApprovalExitsOne(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ACC key: %v", err)
+	}
+	approval := signedApproval(t, priv, func(a *hitlApproval) {
+		a.ExpiresAtUnix = time.Now().Add(-time.Minute).Unix()
+	})
+	res := runCLI(t, append(accBaseArgs(t),
+		"-hitl-approval", approvalFile(t, approval),
+		"-hitl-pubkey-file", writeACCPubKey(t, priv.Public().(ed25519.PublicKey)))...)
+	if res.exitCode != 1 {
+		t.Fatalf("expired approval must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "expired") {
+		t.Fatalf("expected expiry error, got: %s", res.stderr)
+	}
+}
+
+func TestUnapprovedApprovalExitsOne(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ACC key: %v", err)
+	}
+	approval := signedApproval(t, priv, func(a *hitlApproval) {
+		a.Approved = false
+	})
+	res := runCLI(t, append(accBaseArgs(t),
+		"-hitl-approval", approvalFile(t, approval),
+		"-hitl-pubkey-file", writeACCPubKey(t, priv.Public().(ed25519.PublicKey)))...)
+	if res.exitCode != 1 {
+		t.Fatalf("approved=false must exit 1, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "not approved") {
+		t.Fatalf("expected not-approved error, got: %s", res.stderr)
+	}
+}
+
+func TestMismatchedApprovalBindingExitsOne(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ACC key: %v", err)
+	}
+	pubPath := writeACCPubKey(t, priv.Public().(ed25519.PublicKey))
+	cases := []struct {
+		name   string
+		mutate func(*hitlApproval)
+	}{
+		{"wrong intent_id", func(a *hitlApproval) { a.IntentID = "intent-other" }},
+		{"wrong scope_id", func(a *hitlApproval) { a.ScopeID = "scope-other" }},
+		{"wrong capability", func(a *hitlApproval) { a.Capability = "dns" }},
+		{"wrong execution_id", func(a *hitlApproval) { a.ExecutionID = "exec-other" }},
+		{"unknown capability", func(a *hitlApproval) { a.Capability = "shell" }},
+	}
+	for _, tc := range cases {
+		res := runCLI(t, append(accBaseArgs(t),
+			"-hitl-approval", approvalFile(t, signedApproval(t, priv, tc.mutate)),
+			"-hitl-pubkey-file", pubPath)...)
+		if res.exitCode != 1 {
+			t.Fatalf("mismatched approval (%s) must exit 1, got %d", tc.name, res.exitCode)
+		}
+		if !strings.Contains(res.stderr, "HITL approval verification failed") {
+			t.Fatalf("expected verification failure for %s, got: %s", tc.name, res.stderr)
+		}
+	}
+}
+
+func TestMalformedApprovalJSONFailsClosed(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ACC key: %v", err)
+	}
+	pubPath := writeACCPubKey(t, priv.Public().(ed25519.PublicKey))
+	cases := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"malformed JSON", `{"approval_id": `, "parse HITL approval"},
+		{"unknown field", `{"approval_id": "a", "unknown_field": 1}`, "unknown field"},
+		{"trailing data", `{"approval_id": "a"} {"approval_id": "b"}`, "trailing data"},
+	}
+	for _, tc := range cases {
+		path := filepath.Join(t.TempDir(), "approval.json")
+		if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+			t.Fatalf("write approval: %v", err)
+		}
+		res := runCLI(t, append(accBaseArgs(t), "-hitl-approval", path, "-hitl-pubkey-file", pubPath)...)
+		if res.exitCode != 1 {
+			t.Fatalf("malformed approval (%s) must exit 1, got %d", tc.name, res.exitCode)
+		}
+		if !strings.Contains(res.stderr, tc.wantErr) {
+			t.Fatalf("expected %q error for %s, got: %s", tc.wantErr, tc.name, res.stderr)
+		}
+	}
+}
+
+func TestApprovalWithoutPubkeyFailsClosed(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ACC key: %v", err)
+	}
+	res := runCLI(t, append(accBaseArgs(t), "-hitl-approval", approvalFile(t, signedApproval(t, priv, nil)))...)
+	if res.exitCode == 0 {
+		t.Fatalf("-hitl-approval without -hitl-pubkey-file must fail closed, got exit %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "requires -hitl-pubkey-file") {
+		t.Fatalf("expected missing-pubkey error, got: %s", res.stderr)
+	}
+}
+
+func TestDevHitlEphemeralApprovalSatisfiesHITL(t *testing.T) {
+	res := runCLI(t, append(accBaseArgs(t), "-dev-hitl-ephemeral-key", "-reverify")...)
+	if res.exitCode != 0 {
+		t.Fatalf("dev ephemeral ACC approval must satisfy HITL (exit 0), got %d: %s", res.exitCode, res.stderr)
+	}
+	if !strings.Contains(res.stderr, "not for production") {
+		t.Fatalf("expected non-production warning on stderr, got: %s", res.stderr)
+	}
+	if !strings.Contains(res.stdout, "pre-dispatch re-verification decision=DECISION_ALLOW") {
+		t.Fatalf("expected re-verification ALLOW, got: %s", res.stdout)
+	}
+}
+
+func TestDevHitlEphemeralCombinationsRejected(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ACC key: %v", err)
+	}
+	res := runCLI(t, append(accBaseArgs(t),
+		"-dev-hitl-ephemeral-key", "-hitl-pubkey-file", writeACCPubKey(t, priv.Public().(ed25519.PublicKey)))...)
+	if res.exitCode == 0 {
+		t.Fatalf("-dev-hitl-ephemeral-key with -hitl-pubkey-file must be rejected, got exit %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "mutually exclusive") {
+		t.Fatalf("expected mutual-exclusion error, got: %s", res.stderr)
+	}
+
+	res = runCLI(t, append(accBaseArgs(t),
+		"-dev-hitl-ephemeral-key", "-hitl-approval", approvalFile(t, signedApproval(t, priv, nil)))...)
+	if res.exitCode == 0 {
+		t.Fatalf("-dev-hitl-ephemeral-key with -hitl-approval must be rejected, got exit %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "must not be combined") {
+		t.Fatalf("expected combination error, got: %s", res.stderr)
 	}
 }

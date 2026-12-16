@@ -12,6 +12,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -69,6 +70,12 @@ type config struct {
 	simulateUnhealthy     bool
 	simulateDispatchDelay time.Duration
 	simulateScopeRotated  bool
+	hitlApprovalPath      string
+	hitlPubkeyFile        string
+	devHITLEphemeral      bool
+	scopeIDFlag           string
+	intentIDFlag          string
+	executionIDFlag       string
 }
 
 type jsonProfile struct {
@@ -104,6 +111,12 @@ func parseConfig(args []string, stderr io.Writer) (*config, map[string]bool, err
 	fs.BoolVar(&cfg.simulateUnhealthy, "simulate-unhealthy", false, "report an unhealthy system before dispatch (requires -reverify)")
 	fs.DurationVar(&cfg.simulateDispatchDelay, "simulate-dispatch-delay", 0, "advance dispatch time by this duration before re-verification, >= 0 (requires -reverify)")
 	fs.BoolVar(&cfg.simulateScopeRotated, "simulate-scope-rotated", false, "amend the current scope so it differs at re-verification (requires -reverify)")
+	fs.StringVar(&cfg.hitlApprovalPath, "hitl-approval", "", "path to a signed ARES-ACC HITL approval artifact (JSON)")
+	fs.StringVar(&cfg.hitlPubkeyFile, "hitl-pubkey-file", "", "path to the ARES-ACC approver Ed25519 public key (PKIX PEM or raw 32 bytes)")
+	fs.BoolVar(&cfg.devHITLEphemeral, "dev-hitl-ephemeral-key", false, "generate an ephemeral ARES-ACC approver key and self-sign the HITL approval (development only, never production)")
+	fs.StringVar(&cfg.scopeIDFlag, "scope-id", "", "explicit scope_id for reproducible scope and approval binding (random if unset)")
+	fs.StringVar(&cfg.intentIDFlag, "intent-id", "", "explicit intent_id for reproducible approval binding (random if unset)")
+	fs.StringVar(&cfg.executionIDFlag, "execution-id", "", "explicit execution_id for reproducible approval binding (random if unset)")
 	if err := fs.Parse(args); err != nil {
 		return nil, nil, err
 	}
@@ -158,6 +171,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if !cfg.reverify && (cfg.simulateRevoked || cfg.simulateUnhealthy || cfg.simulateDispatchDelay != 0 || cfg.simulateScopeRotated) {
 		fmt.Fprintln(stderr, "ares-cli: -simulate-* flags require -reverify")
+		return exitDeny
+	}
+	if cfg.devHITLEphemeral && cfg.hitlPubkeyFile != "" {
+		fmt.Fprintln(stderr, "ares-cli: -dev-hitl-ephemeral-key and -hitl-pubkey-file are mutually exclusive")
+		return exitDeny
+	}
+	if cfg.devHITLEphemeral && cfg.hitlApprovalPath != "" {
+		fmt.Fprintln(stderr, "ares-cli: -dev-hitl-ephemeral-key fabricates its own approval; -hitl-approval must not be combined with it")
+		return exitDeny
+	}
+	if cfg.hitlApprovalPath != "" && cfg.hitlPubkeyFile == "" {
+		fmt.Fprintln(stderr, "ares-cli: -hitl-approval requires -hitl-pubkey-file (never auto-trust unknown approver keys)")
 		return exitDeny
 	}
 
@@ -279,7 +304,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	scopeID, intentID, executionID, err := newIdentifiers()
+	scopeID, err := resolveIdentifier(cfg.scopeIDFlag, "scope_id")
+	if err != nil {
+		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
+		return exitDeny
+	}
+	intentID, err := resolveIdentifier(cfg.intentIDFlag, "intent_id")
+	if err != nil {
+		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
+		return exitDeny
+	}
+	executionID, err := resolveIdentifier(cfg.executionIDFlag, "execution_id")
+	if err != nil {
+		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
+		return exitDeny
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
 		return exitDeny
@@ -327,6 +366,35 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "scope_id=%s intent_id=%s execution_id=%s\n", scope.GetScopeId(), intentID, executionID)
 	fmt.Fprintf(stdout, "decision=%s reason=%q\n", decision.GetStatus().String(), decision.GetReason())
 
+	effectiveHitl := hitlCaps
+	if decision.GetStatus() == edgev1.DecisionStatus_DECISION_DEFER && (cfg.hitlApprovalPath != "" || cfg.devHITLEphemeral) {
+		artifact, accPub, err := resolveHITLApproval(cfg, stderr, now, intentID, scopeID, cap, executionID)
+		if err != nil {
+			fmt.Fprintf(stderr, "ares-cli: HITL approval verification failed: %v\n", err)
+			return exitDeny
+		}
+		if err := verifyHITLApproval(artifact, accPub, now.Unix(), intentID, scopeID, cap, executionID); err != nil {
+			fmt.Fprintf(stderr, "ares-cli: HITL approval verification failed: %v\n", err)
+			return exitDeny
+		}
+		fmt.Fprintf(stdout, "HITL approval verified approval_id=%s approver_key_id=%s\n", artifact.ApprovalID, artifact.ApproverKeyID)
+		satisfied := make(map[edgev1.Capability]bool, len(hitlCaps))
+		for hitlCap := range hitlCaps {
+			if hitlCap != cap {
+				satisfied[hitlCap] = true
+			}
+		}
+		effectiveHitl = satisfied
+		decision = policy.Evaluate(policy.EvalInput{
+			Intent:              intent,
+			ExecutionID:         executionID,
+			NowUTCUnix:          uint64(now.Unix()),
+			AllowedCapabilities: allowedCaps,
+			RequireHITLCaps:     satisfied,
+		}, ring)
+		fmt.Fprintf(stdout, "post-approval decision=%s reason=%q\n", decision.GetStatus().String(), decision.GetReason())
+	}
+
 	var reDecision *edgev1.PolicyDecision
 	if cfg.reverify {
 		state := &dispatchState{
@@ -335,7 +403,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			healthy: !cfg.simulateUnhealthy,
 			now:     uint64(now.Add(cfg.simulateDispatchDelay).Unix()),
 			allowed: allowedCaps,
-			hitl:    hitlCaps,
+			hitl:    effectiveHitl,
 			rotated: cfg.simulateScopeRotated,
 		}
 		checker := policy.NewPreDispatchChecker(state, ring)
@@ -423,6 +491,194 @@ func (s *dispatchState) HITLCapabilities() map[edgev1.Capability]bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.hitl
+}
+
+const hitlApprovalDomain = "ares-acc:hitl-approval:v1:"
+
+const devACCApproverKeyID = "dev-ephemeral-acc-approver"
+
+type hitlApproval struct {
+	ApprovalID    string `json:"approval_id"`
+	IntentID      string `json:"intent_id"`
+	ScopeID       string `json:"scope_id"`
+	Capability    string `json:"capability"`
+	ExecutionID   string `json:"execution_id"`
+	ApproverKeyID string `json:"approver_key_id"`
+	Approved      bool   `json:"approved"`
+	ExpiresAtUnix int64  `json:"expires_at_unix"`
+	Signature     []byte `json:"signature"`
+}
+
+func loadHITLApproval(path string) (*hitlApproval, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read HITL approval %s: %w", path, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	approval := &hitlApproval{}
+	if err := dec.Decode(approval); err != nil {
+		return nil, fmt.Errorf("parse HITL approval %s: %w", path, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("parse HITL approval %s: unexpected trailing data after JSON object", path)
+	}
+	return approval, nil
+}
+
+func loadHITLPublicKey(path string) (ed25519.PublicKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read HITL public key: %w", err)
+	}
+	if block, _ := pem.Decode(data); block != nil {
+		if block.Type != "PUBLIC KEY" {
+			return nil, fmt.Errorf("unsupported PEM block type %q (want PKIX \"PUBLIC KEY\")", block.Type)
+		}
+		key, err := x509.ParsePKIXPublicKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse PKIX public key: %w", err)
+		}
+		pub, ok := key.(ed25519.PublicKey)
+		if !ok {
+			return nil, errors.New("HITL public key file does not contain an Ed25519 public key")
+		}
+		return pub, nil
+	}
+	raw := strings.TrimSpace(string(data))
+	if len(raw) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(raw), nil
+	}
+	return nil, fmt.Errorf("HITL public key file must be PKIX PEM or a raw %d-byte Ed25519 public key", ed25519.PublicKeySize)
+}
+
+func canonicalHITLApprovalBytes(a *hitlApproval) ([]byte, error) {
+	if a == nil {
+		return nil, errors.New("HITL approval artifact missing")
+	}
+	var buf bytes.Buffer
+	buf.WriteString(hitlApprovalDomain)
+	writeHITLLenString(&buf, a.ApprovalID)
+	writeHITLLenString(&buf, a.IntentID)
+	writeHITLLenString(&buf, a.ScopeID)
+	writeHITLLenString(&buf, a.Capability)
+	writeHITLLenString(&buf, a.ExecutionID)
+	writeHITLLenString(&buf, a.ApproverKeyID)
+	if a.Approved {
+		buf.WriteByte(1)
+	} else {
+		buf.WriteByte(0)
+	}
+	writeHITLUint64(&buf, uint64(a.ExpiresAtUnix))
+	return buf.Bytes(), nil
+}
+
+func signHITLApproval(priv ed25519.PrivateKey, a *hitlApproval) error {
+	if len(priv) != ed25519.PrivateKeySize {
+		return fmt.Errorf("invalid ed25519 private key length %d", len(priv))
+	}
+	canonical, err := canonicalHITLApprovalBytes(a)
+	if err != nil {
+		return err
+	}
+	a.Signature = ed25519.Sign(priv, canonical)
+	return nil
+}
+
+func verifyHITLApproval(a *hitlApproval, accPub ed25519.PublicKey, nowUTCUnix int64, intentID, scopeID string, cap edgev1.Capability, executionID string) error {
+	if a == nil {
+		return errors.New("HITL approval artifact missing")
+	}
+	if strings.TrimSpace(a.ApprovalID) == "" {
+		return errors.New("approval_id must not be empty")
+	}
+	if strings.TrimSpace(a.ApproverKeyID) == "" {
+		return errors.New("approver_key_id must not be empty")
+	}
+	approvalCap, err := parseCapability(a.Capability, "capability")
+	if err != nil {
+		return err
+	}
+	if approvalCap != cap {
+		return fmt.Errorf("approval capability %q does not match requested capability", a.Capability)
+	}
+	if !a.Approved {
+		return errors.New("approval is not approved")
+	}
+	if a.ExpiresAtUnix <= nowUTCUnix {
+		return errors.New("approval expired in UTC time")
+	}
+	if a.IntentID != intentID {
+		return fmt.Errorf("approval intent_id %q does not match evaluated intent %q", a.IntentID, intentID)
+	}
+	if a.ScopeID != scopeID {
+		return fmt.Errorf("approval scope_id %q does not match evaluated scope %q", a.ScopeID, scopeID)
+	}
+	if a.ExecutionID != executionID {
+		return fmt.Errorf("approval execution_id %q does not match evaluated execution %q", a.ExecutionID, executionID)
+	}
+	if len(accPub) != ed25519.PublicKeySize {
+		return errors.New("invalid ARES-ACC approver public key")
+	}
+	canonical, err := canonicalHITLApprovalBytes(a)
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(accPub, canonical, a.Signature) {
+		return errors.New("HITL approval signature verification failed")
+	}
+	return nil
+}
+
+func resolveHITLApproval(cfg *config, stderr io.Writer, now time.Time, intentID, scopeID string, cap edgev1.Capability, executionID string) (*hitlApproval, ed25519.PublicKey, error) {
+	if cfg.devHITLEphemeral {
+		fmt.Fprintln(stderr, "WARNING: -dev-hitl-ephemeral-key generates a non-persistent ephemeral ARES-ACC approver key and self-signs the HITL approval; this mode is not for production use")
+		accPub, accPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, nil, fmt.Errorf("generate ephemeral ARES-ACC key: %w", err)
+		}
+		approvalID, err := randomID()
+		if err != nil {
+			return nil, nil, fmt.Errorf("generate approval_id: %w", err)
+		}
+		artifact := &hitlApproval{
+			ApprovalID:    approvalID,
+			IntentID:      intentID,
+			ScopeID:       scopeID,
+			Capability:    strings.ToLower(strings.TrimSpace(cfg.capName)),
+			ExecutionID:   executionID,
+			ApproverKeyID: devACCApproverKeyID,
+			Approved:      true,
+			ExpiresAtUnix: now.Add(time.Hour).Unix(),
+		}
+		if err := signHITLApproval(accPriv, artifact); err != nil {
+			return nil, nil, err
+		}
+		return artifact, accPub, nil
+	}
+	artifact, err := loadHITLApproval(cfg.hitlApprovalPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	accPub, err := loadHITLPublicKey(cfg.hitlPubkeyFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	return artifact, accPub, nil
+}
+
+func writeHITLLenString(buf *bytes.Buffer, s string) {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], uint32(len(s)))
+	buf.Write(b[:])
+	buf.WriteString(s)
+}
+
+func writeHITLUint64(buf *bytes.Buffer, v uint64) {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], v)
+	buf.Write(b[:])
 }
 
 func resolvePrivateKey(cfg *config, stderr io.Writer) (ed25519.PrivateKey, error) {
@@ -616,20 +872,16 @@ func validateHostnameToken(host string) error {
 	return nil
 }
 
-func newIdentifiers() (scopeID, intentID, executionID string, err error) {
-	scopeID, err = randomID()
-	if err != nil {
-		return "", "", "", fmt.Errorf("generate scope_id: %w", err)
+func resolveIdentifier(flagValue, label string) (string, error) {
+	trimmed := strings.TrimSpace(flagValue)
+	if trimmed != "" {
+		return trimmed, nil
 	}
-	intentID, err = randomID()
+	id, err := randomID()
 	if err != nil {
-		return "", "", "", fmt.Errorf("generate intent_id: %w", err)
+		return "", fmt.Errorf("generate %s: %w", label, err)
 	}
-	executionID, err = randomID()
-	if err != nil {
-		return "", "", "", fmt.Errorf("generate execution_id: %w", err)
-	}
-	return scopeID, intentID, executionID, nil
+	return id, nil
 }
 
 func randomID() (string, error) {
