@@ -86,6 +86,8 @@ type config struct {
 	dispatchTTL           time.Duration
 	verifyEvidence        bool
 	evidenceDir           string
+	verifyEvidenceDir     string
+	exportEvidence        string
 	pipeCAPEM             []byte
 	pipeCertPEM           []byte
 	pipeKeyPEM            []byte
@@ -140,6 +142,8 @@ func parseConfig(args []string, stderr io.Writer) (*config, map[string]bool, err
 	fs.DurationVar(&cfg.dispatchTTL, "dispatch-ttl", 30*time.Second, "intent dispatch TTL; capped by the signed scope's UTC expiry (must be > 0)")
 	fs.BoolVar(&cfg.verifyEvidence, "verify-evidence", false, "record dispatch outcomes and EmergencyKill events into an in-memory evidence chain and verify it fail-closed at end of run (requires -dispatch)")
 	fs.StringVar(&cfg.evidenceDir, "evidence-dir", "", "persist the evidence JSONL log and artifact vault under this directory so forensic records survive process exit; the chain resumes from any existing log (requires -dispatch and -verify-evidence)")
+	fs.StringVar(&cfg.verifyEvidenceDir, "verify-evidence-dir", "", "standalone offline verification of an evidence directory (evidence.log + artifacts/); takes no keys or policy flags")
+	fs.StringVar(&cfg.exportEvidence, "export-evidence", "", "export a verified evidence directory to a deterministic .tar.gz/.tgz archive or directory bundle (requires -verify-evidence-dir)")
 	if err := fs.Parse(args); err != nil {
 		return nil, nil, err
 	}
@@ -176,6 +180,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 	cfg, visited, err := parseConfig(args, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
+		return exitDeny
+	}
+
+	if cfg.verifyEvidenceDir != "" {
+		if conflict := firstOfflineConflict(visited); conflict != "" {
+			fmt.Fprintf(stderr, "ares-cli: -verify-evidence-dir cannot be combined with -%s (offline verification takes no keys or policy flags)\n", conflict)
+			return exitDeny
+		}
+		return runVerifyEvidenceDir(cfg, stdout, stderr)
+	}
+	if cfg.exportEvidence != "" {
+		fmt.Fprintln(stderr, "ares-cli: -export-evidence requires -verify-evidence-dir")
 		return exitDeny
 	}
 
