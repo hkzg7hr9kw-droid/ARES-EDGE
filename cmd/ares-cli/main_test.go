@@ -43,6 +43,23 @@ func writeTestKey(t *testing.T) string {
 	return path
 }
 
+func writeProfile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "profile.json")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write profile: %v", err)
+	}
+	return path
+}
+
+func dnsProfile(t *testing.T) string {
+	t.Helper()
+	return writeProfile(t, `{
+		"authorized_targets": ["example.com"],
+		"allowed_capabilities": ["dns"]
+	}`)
+}
+
 func runCLI(t *testing.T, args ...string) cliResult {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
@@ -76,7 +93,7 @@ func TestKeyFileWithDevEphemeralKeyRejected(t *testing.T) {
 }
 
 func TestDevEphemeralKeyWarnsOnStderr(t *testing.T) {
-	res := runCLI(t, "-dev-ephemeral-key", "-issuer-key-id", testKeyID, "-cap", "dns", "-target", testDNSHost, "-allow-targets", testDNSHost)
+	res := runCLI(t, "-dev-ephemeral-key", "-issuer-key-id", testKeyID, "-cap", "dns", "-target", testDNSHost, "-allow-targets", testDNSHost, "-config", dnsProfile(t))
 	if res.exitCode != 0 {
 		t.Fatalf("-dev-ephemeral-key evaluation should succeed, got exit %d: %s", res.exitCode, res.stderr)
 	}
@@ -195,7 +212,7 @@ func TestMalformedTargetsRejected(t *testing.T) {
 }
 
 func TestDecisionAllowExitsZero(t *testing.T) {
-	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-allow-targets", testDNSHost, "-record-type", "A")...)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-allow-targets", testDNSHost, "-record-type", "A", "-config", dnsProfile(t))...)
 	if res.exitCode != 0 {
 		t.Fatalf("DECISION_ALLOW must exit 0, got %d: %s", res.exitCode, res.stderr)
 	}
@@ -208,7 +225,12 @@ func TestDecisionAllowExitsZero(t *testing.T) {
 }
 
 func TestDecisionAllowPortscanExitsZero(t *testing.T) {
-	res := runCLI(t, append(validBaseArgs(t), "-cap", "portscan", "-target", "10.0.0.1", "-allow-targets", "10.0.0.1", "-ports", "80,443")...)
+	profile := writeProfile(t, `{
+		"authorized_targets": ["10.0.0.1"],
+		"allowed_ports": [80, 443],
+		"allowed_capabilities": ["portscan"]
+	}`)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "portscan", "-target", "10.0.0.1", "-config", profile)...)
 	if res.exitCode != 0 {
 		t.Fatalf("portscan DECISION_ALLOW must exit 0, got %d: %s", res.exitCode, res.stderr)
 	}
@@ -218,7 +240,7 @@ func TestDecisionAllowPortscanExitsZero(t *testing.T) {
 }
 
 func TestDecisionDenyExitsOne(t *testing.T) {
-	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-exclude-targets", testDNSHost)...)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-exclude-targets", testDNSHost, "-config", dnsProfile(t))...)
 	if res.exitCode != 1 {
 		t.Fatalf("DECISION_DENY must exit 1, got %d", res.exitCode)
 	}
@@ -228,7 +250,7 @@ func TestDecisionDenyExitsOne(t *testing.T) {
 }
 
 func TestTargetNotInAllowTargetsDenies(t *testing.T) {
-	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", "other.example.net", "-allow-targets", testDNSHost)...)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", "other.example.net", "-allow-targets", testDNSHost, "-config", dnsProfile(t))...)
 	if res.exitCode != 1 {
 		t.Fatalf("target omitted from -allow-targets must exit 1, got %d", res.exitCode)
 	}
@@ -236,17 +258,19 @@ func TestTargetNotInAllowTargetsDenies(t *testing.T) {
 		t.Fatalf("expected DECISION_DENY for unlisted target, got: %s", res.stdout)
 	}
 
-	res = runCLI(t, append(validBaseArgs(t), "-cap", "http", "-target", "https://"+testDNSHost)...)
+	profile := writeProfile(t, `{"allowed_capabilities": ["http"]}`)
+	res = runCLI(t, append(validBaseArgs(t), "-cap", "http", "-target", "https://"+testDNSHost, "-config", profile)...)
 	if res.exitCode != 1 {
-		t.Fatalf("http target with no -allow-targets must exit 1, got %d", res.exitCode)
+		t.Fatalf("http target with empty authorized_targets must exit 1, got %d", res.exitCode)
 	}
 	if !strings.Contains(res.stdout, "decision=DECISION_DENY") {
-		t.Fatalf("expected DECISION_DENY with no -allow-targets, got: %s", res.stdout)
+		t.Fatalf("expected DECISION_DENY with empty authorized_targets, got: %s", res.stdout)
 	}
 }
 
 func TestDecisionDeferExitsTwo(t *testing.T) {
-	res := runCLI(t, append(validBaseArgs(t), "-cap", "http", "-target", "https://"+testDNSHost, "-allow-targets", testDNSHost, "-hitl", "http")...)
+	httpProfile := writeProfile(t, `{"authorized_targets": ["example.com"], "allowed_capabilities": ["http"]}`)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "http", "-target", "https://"+testDNSHost, "-hitl", "http", "-config", httpProfile)...)
 	if res.exitCode != 2 {
 		t.Fatalf("DECISION_DEFER must exit 2, got %d", res.exitCode)
 	}
@@ -287,11 +311,207 @@ func TestRawSeedKeyFileAccepted(t *testing.T) {
 	if err := os.WriteFile(path, priv.Seed(), 0o600); err != nil {
 		t.Fatalf("write seed key: %v", err)
 	}
-	res := runCLI(t, "-key-file", path, "-issuer-key-id", testKeyID, "-cap", "dns", "-target", testDNSHost, "-allow-targets", testDNSHost)
+	res := runCLI(t, "-key-file", path, "-issuer-key-id", testKeyID, "-cap", "dns", "-target", testDNSHost, "-allow-targets", testDNSHost, "-config", dnsProfile(t))
 	if res.exitCode != 0 {
 		t.Fatalf("raw 32-byte seed key file must be accepted, got exit %d: %s", res.exitCode, res.stderr)
 	}
 	if !strings.Contains(res.stdout, "decision=DECISION_ALLOW") {
 		t.Fatalf("expected DECISION_ALLOW with seed key, got: %s", res.stdout)
+	}
+}
+
+func TestValidProfileAllows(t *testing.T) {
+	profile := writeProfile(t, `{
+		"authorized_targets": ["example.com"],
+		"allowed_capabilities": ["dns"],
+		"ttl_seconds": 600,
+		"max_requests_per_sec": 10,
+		"issuer_key_id": "`+testKeyID+`",
+		"policy_version": "v0.1"
+	}`)
+	res := runCLI(t, "-key-file", writeTestKey(t), "-cap", "dns", "-target", testDNSHost, "-config", profile)
+	if res.exitCode != 0 {
+		t.Fatalf("valid profile must produce DECISION_ALLOW (exit 0), got %d: %s", res.exitCode, res.stderr)
+	}
+	if !strings.Contains(res.stdout, "decision=DECISION_ALLOW") {
+		t.Fatalf("expected DECISION_ALLOW in output, got: %s", res.stdout)
+	}
+	if !strings.Contains(res.stdout, allowLabel) {
+		t.Fatalf("expected ALLOW non-execution label in output, got: %s", res.stdout)
+	}
+}
+
+func TestUnknownJSONKeyFailsClosed(t *testing.T) {
+	profile := writeProfile(t, `{"authorized_targets": ["example.com"], "unknown_field": true}`)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", profile)...)
+	if res.exitCode == 0 {
+		t.Fatalf("unknown JSON key must fail closed, got exit %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "unknown field") {
+		t.Fatalf("expected unknown-field error, got: %s", res.stderr)
+	}
+}
+
+func TestMalformedJSONFailsClosed(t *testing.T) {
+	profile := writeProfile(t, `{"authorized_targets": [`)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", profile)...)
+	if res.exitCode == 0 {
+		t.Fatalf("malformed JSON must fail closed, got exit %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "parse config") {
+		t.Fatalf("expected parse error, got: %s", res.stderr)
+	}
+}
+
+func TestTrailingDataInConfigFailsClosed(t *testing.T) {
+	profile := writeProfile(t, `{"allowed_capabilities": ["dns"]} {"allowed_capabilities": ["http"]}`)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", profile)...)
+	if res.exitCode == 0 {
+		t.Fatalf("trailing data after JSON object must fail closed, got exit %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "trailing data") {
+		t.Fatalf("expected trailing-data error, got: %s", res.stderr)
+	}
+}
+
+func TestMissingConfigFileFailsClosed(t *testing.T) {
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", filepath.Join(t.TempDir(), "missing.json"))...)
+	if res.exitCode == 0 {
+		t.Fatalf("missing config file must fail closed, got exit %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "read config") {
+		t.Fatalf("expected config read error, got: %s", res.stderr)
+	}
+}
+
+func TestEmptyConfigFileFailsClosed(t *testing.T) {
+	profile := writeProfile(t, "")
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", profile)...)
+	if res.exitCode == 0 {
+		t.Fatalf("empty config file must fail closed, got exit %d", res.exitCode)
+	}
+	if !strings.Contains(res.stderr, "parse config") {
+		t.Fatalf("expected parse error for empty config, got: %s", res.stderr)
+	}
+}
+
+func TestFlagOverridesProfile(t *testing.T) {
+	profile := writeProfile(t, `{
+		"authorized_targets": ["profile.example.net"],
+		"allowed_capabilities": ["dns"],
+		"hitl_capabilities": ["dns"],
+		"issuer_key_id": "`+testKeyID+`"
+	}`)
+	base := []string{"-key-file", writeTestKey(t), "-cap", "dns", "-config", profile}
+
+	res := runCLI(t, append(base, "-target", "flag.example.org", "-allow-targets", "flag.example.org", "-hitl", "")...)
+	if res.exitCode != 0 {
+		t.Fatalf("-allow-targets and -hitl flag overrides should yield ALLOW, got %d: %s", res.exitCode, res.stderr)
+	}
+	if !strings.Contains(res.stdout, "decision=DECISION_ALLOW") {
+		t.Fatalf("expected DECISION_ALLOW after flag overrides, got: %s", res.stdout)
+	}
+
+	res = runCLI(t, append(base, "-target", testDNSHost, "-allow-targets", testDNSHost, "-exclude-targets", testDNSHost)...)
+	if res.exitCode != 1 {
+		t.Fatalf("-exclude-targets flag override must yield DENY, got %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "decision=DECISION_DENY") {
+		t.Fatalf("expected DECISION_DENY after exclude override, got: %s", res.stdout)
+	}
+}
+
+func TestPortsFlagOverridesProfile(t *testing.T) {
+	profile := writeProfile(t, `{
+		"authorized_targets": ["10.0.0.1"],
+		"allowed_ports": [80],
+		"allowed_capabilities": ["portscan"]
+	}`)
+	base := []string{"-key-file", writeTestKey(t), "-issuer-key-id", testKeyID, "-cap", "portscan", "-target", "10.0.0.1", "-config", profile}
+
+	res := runCLI(t, base...)
+	if res.exitCode != 0 {
+		t.Fatalf("profile ports [80] should allow portscan, got %d: %s", res.exitCode, res.stderr)
+	}
+
+	res = runCLI(t, append(base, "-ports", "443")...)
+	if res.exitCode != 0 {
+		t.Fatalf("-ports flag override to 443 should yield ALLOW, got %d: %s", res.exitCode, res.stderr)
+	}
+}
+
+func TestProfileIssuerKeyIDUsedWhenFlagAbsent(t *testing.T) {
+	profile := writeProfile(t, `{"allowed_capabilities": ["dns"], "issuer_key_id": "`+testKeyID+`"}`)
+	res := runCLI(t, "-key-file", writeTestKey(t), "-cap", "dns", "-target", "unauthorized.example.net", "-config", profile)
+	if res.exitCode != 1 {
+		t.Fatalf("profile issuer_key_id should be accepted and unauthorized target denied, got %d: %s", res.exitCode, res.stderr)
+	}
+	if !strings.Contains(res.stdout, "decision=DECISION_DENY") {
+		t.Fatalf("expected DECISION_DENY for unauthorized target, got: %s", res.stdout)
+	}
+}
+
+func TestFailClosedDefaults(t *testing.T) {
+	profile := writeProfile(t, `{}`)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-allow-targets", testDNSHost, "-config", profile)...)
+	if res.exitCode != 1 {
+		t.Fatalf("empty allowed_capabilities must deny, got exit %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "decision=DECISION_DENY") {
+		t.Fatalf("expected DECISION_DENY for empty allowed_capabilities, got: %s", res.stdout)
+	}
+
+	profile = writeProfile(t, `{"allowed_capabilities": [], "authorized_targets": []}`)
+	res = runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", profile)...)
+	if res.exitCode != 1 {
+		t.Fatalf("explicitly empty capability and target lists must deny, got exit %d", res.exitCode)
+	}
+	if !strings.Contains(res.stdout, "decision=DECISION_DENY") {
+		t.Fatalf("expected DECISION_DENY for explicitly empty lists, got: %s", res.stdout)
+	}
+}
+
+func TestProfileInvalidValuesRejected(t *testing.T) {
+	cases := []struct {
+		name    string
+		profile string
+		wantErr string
+	}{
+		{"unknown capability in allowed_capabilities", `{"allowed_capabilities": ["rdns"]}`, "unknown capability"},
+		{"unknown capability in hitl_capabilities", `{"hitl_capabilities": ["shell"]}`, "unknown capability"},
+		{"port zero in allowed_ports", `{"allowed_ports": [0]}`, "out of range"},
+		{"port above max in allowed_ports", `{"allowed_ports": [65536]}`, "out of range"},
+		{"negative ttl_seconds", `{"ttl_seconds": -1}`, "ttl_seconds"},
+		{"zero ttl_seconds", `{"ttl_seconds": 0}`, "ttl_seconds"},
+		{"negative max_requests_per_sec", `{"max_requests_per_sec": -5}`, "max_requests_per_sec"},
+		{"empty policy_version", `{"policy_version": "  "}`, "policy_version"},
+		{"empty entry in authorized_targets", `{"authorized_targets": [" "]}`, "empty entry"},
+		{"empty entry in excluded_targets", `{"excluded_targets": [""]}`, "empty entry"},
+	}
+	for _, tc := range cases {
+		profile := writeProfile(t, tc.profile)
+		res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", profile)...)
+		if res.exitCode == 0 {
+			t.Fatalf("invalid profile (%s) must be rejected, got exit %d", tc.name, res.exitCode)
+		}
+		if !strings.Contains(res.stderr, tc.wantErr) {
+			t.Fatalf("expected %q error for %s, got: %s", tc.wantErr, tc.name, res.stderr)
+		}
+	}
+}
+
+func TestProfileDeduplicates(t *testing.T) {
+	profile := writeProfile(t, `{
+		"authorized_targets": ["example.com", "example.com", "EXAMPLE.COM", "Example.COM"],
+		"excluded_targets": ["blocked.example.net", "blocked.example.net"],
+		"allowed_ports": [80, 80, 443, 443],
+		"allowed_capabilities": ["dns", "dns", "portscan"]
+	}`)
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "dns", "-target", testDNSHost, "-config", profile)...)
+	if res.exitCode != 0 {
+		t.Fatalf("duplicated profile entries must deduplicate to a valid scope, got %d: %s", res.exitCode, res.stderr)
+	}
+	if !strings.Contains(res.stdout, "decision=DECISION_ALLOW") {
+		t.Fatalf("expected DECISION_ALLOW with deduplicated profile, got: %s", res.stdout)
 	}
 }

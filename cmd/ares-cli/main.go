@@ -1,15 +1,18 @@
-// Command ares-cli is the Step 1.1 flag-driven policy evaluation CLI for
-// ARES-EDGE. It builds a signed scope and typed intent from flags, evaluates
-// them with policy.Evaluate, and exits 0 (ALLOW), 1 (DENY or usage error),
-// or 2 (DEFER / HITL approval required). It performs no network execution
-// and never treats ALLOW as final execution authorization.
+// Command ares-cli is the flag- and profile-driven policy evaluation CLI for
+// ARES-EDGE. It builds a signed scope and typed intent from flags plus an
+// optional JSON configuration profile, evaluates them with policy.Evaluate,
+// and exits 0 (ALLOW), 1 (DENY or usage error), or 2 (DEFER / HITL approval
+// required). It performs no network execution and never treats ALLOW as
+// final execution authorization.
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -32,7 +35,7 @@ const (
 	exitDefer = 2
 )
 
-const policyVersion = "v0.1"
+const defaultPolicyVersion = "v0.1"
 
 var capabilityByName = map[string]edgev1.Capability{
 	"dns":      edgev1.Capability_CAP_RECON_DNS,
@@ -45,6 +48,7 @@ func main() {
 }
 
 type config struct {
+	configFile      string
 	keyFile         string
 	issuerKeyID     string
 	devEphemeralKey bool
@@ -58,12 +62,25 @@ type config struct {
 	ttlSeconds      int
 }
 
-func parseConfig(args []string, stderr io.Writer) (*config, error) {
+type jsonProfile struct {
+	AuthorizedTargets   []string `json:"authorized_targets"`
+	ExcludedTargets     []string `json:"excluded_targets"`
+	AllowedPorts        []int    `json:"allowed_ports"`
+	AllowedCapabilities []string `json:"allowed_capabilities"`
+	HITLCapabilities    []string `json:"hitl_capabilities"`
+	TTLSeconds          *int     `json:"ttl_seconds"`
+	MaxRequestsPerSec   *int     `json:"max_requests_per_sec"`
+	IssuerKeyID         string   `json:"issuer_key_id"`
+	PolicyVersion       *string  `json:"policy_version"`
+}
+
+func parseConfig(args []string, stderr io.Writer) (*config, map[string]bool, error) {
 	fs := flag.NewFlagSet("ares-cli", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfg := &config{}
+	fs.StringVar(&cfg.configFile, "config", "", "path to a JSON configuration profile (explicit flags override profile values)")
 	fs.StringVar(&cfg.keyFile, "key-file", "", "path to an Ed25519 private key (PKCS#8 PEM, raw 64-byte private key, or 32-byte seed)")
-	fs.StringVar(&cfg.issuerKeyID, "issuer-key-id", "", "issuer key ID registered in the ARES-ACC key ring (required)")
+	fs.StringVar(&cfg.issuerKeyID, "issuer-key-id", "", "issuer key ID registered in the ARES-ACC key ring (required; profile value used if flag unset)")
 	fs.BoolVar(&cfg.devEphemeralKey, "dev-ephemeral-key", false, "generate a non-persistent ephemeral key (development only, never production)")
 	fs.StringVar(&cfg.capName, "cap", "", "capability to evaluate: dns, http, or portscan (required)")
 	fs.StringVar(&cfg.hitlRaw, "hitl", "", "comma-separated capabilities requiring HITL approval (dns, http, portscan)")
@@ -74,19 +91,51 @@ func parseConfig(args []string, stderr io.Writer) (*config, error) {
 	fs.StringVar(&cfg.recordType, "record-type", "A", "DNS record type (used with -cap dns)")
 	fs.IntVar(&cfg.ttlSeconds, "ttl-seconds", 3600, "signed scope validity window in seconds (must be > 0)")
 	if err := fs.Parse(args); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if fs.NArg() > 0 {
-		return nil, fmt.Errorf("unexpected positional argument %q", fs.Arg(0))
+		return nil, nil, fmt.Errorf("unexpected positional argument %q", fs.Arg(0))
 	}
-	return cfg, nil
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	return cfg, visited, nil
+}
+
+func loadProfile(path string) (*jsonProfile, error) {
+	if path == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	prof := &jsonProfile{}
+	if err := dec.Decode(prof); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("parse config %s: unexpected trailing data after JSON object", path)
+	}
+	return prof, nil
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	cfg, err := parseConfig(args, stderr)
+	cfg, visited, err := parseConfig(args, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
 		return exitDeny
+	}
+
+	prof, err := loadProfile(cfg.configFile)
+	if err != nil {
+		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
+		return exitDeny
+	}
+	if prof == nil {
+		prof = &jsonProfile{}
 	}
 
 	priv, err := resolvePrivateKey(cfg, stderr)
@@ -101,6 +150,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	issuerKeyID := strings.TrimSpace(cfg.issuerKeyID)
+	if !visited["issuer-key-id"] && prof != nil {
+		issuerKeyID = strings.TrimSpace(prof.IssuerKeyID)
+	}
 	if issuerKeyID == "" {
 		fmt.Fprintln(stderr, "ares-cli: -issuer-key-id must not be empty")
 		return exitDeny
@@ -112,19 +164,33 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitDeny
 	}
 
-	hitlCaps := make(map[edgev1.Capability]bool)
-	hitlNames, err := splitList(cfg.hitlRaw, "hitl")
+	allowedCaps, err := parseCapabilityList(prof.AllowedCapabilities, "allowed_capabilities")
 	if err != nil {
 		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
 		return exitDeny
 	}
-	for _, name := range hitlNames {
-		hitlCap, err := parseCapability(name, "hitl")
+
+	hitlCaps := make(map[edgev1.Capability]bool)
+	if visited["hitl"] {
+		hitlNames, err := splitList(cfg.hitlRaw, "hitl")
 		if err != nil {
 			fmt.Fprintf(stderr, "ares-cli: %v\n", err)
 			return exitDeny
 		}
-		hitlCaps[hitlCap] = true
+		for _, name := range hitlNames {
+			hitlCap, err := parseCapability(name, "hitl")
+			if err != nil {
+				fmt.Fprintf(stderr, "ares-cli: %v\n", err)
+				return exitDeny
+			}
+			hitlCaps[hitlCap] = true
+		}
+	} else {
+		hitlCaps, err = parseCapabilityList(prof.HITLCapabilities, "hitl_capabilities")
+		if err != nil {
+			fmt.Fprintf(stderr, "ares-cli: %v\n", err)
+			return exitDeny
+		}
 	}
 
 	reqTarget, err := validateTarget(cfg.target, cap)
@@ -133,18 +199,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitDeny
 	}
 
-	authorized, err := splitList(cfg.allowRaw, "allow-targets")
+	authorized, err := resolveList(visited["allow-targets"], cfg.allowRaw, "allow-targets", prof.AuthorizedTargets, "authorized_targets")
 	if err != nil {
 		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
 		return exitDeny
 	}
-	excluded, err := splitList(cfg.excludeRaw, "exclude-targets")
+	excluded, err := resolveList(visited["exclude-targets"], cfg.excludeRaw, "exclude-targets", prof.ExcludedTargets, "excluded_targets")
 	if err != nil {
 		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
 		return exitDeny
 	}
 
-	ports, err := parsePorts(cfg.portsRaw)
+	ports, err := resolvePorts(visited["ports"], cfg.portsRaw, prof.AllowedPorts)
 	if err != nil {
 		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
 		return exitDeny
@@ -163,9 +229,31 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	if cfg.ttlSeconds <= 0 {
-		fmt.Fprintln(stderr, "ares-cli: -ttl-seconds must be greater than 0")
+	ttlSeconds := cfg.ttlSeconds
+	if !visited["ttl-seconds"] && prof != nil && prof.TTLSeconds != nil {
+		ttlSeconds = *prof.TTLSeconds
+	}
+	if ttlSeconds <= 0 {
+		fmt.Fprintln(stderr, "ares-cli: ttl_seconds must be greater than 0")
 		return exitDeny
+	}
+
+	maxRequestsPerSec := 0
+	if prof != nil && prof.MaxRequestsPerSec != nil {
+		if *prof.MaxRequestsPerSec < 0 {
+			fmt.Fprintln(stderr, "ares-cli: max_requests_per_sec must not be negative")
+			return exitDeny
+		}
+		maxRequestsPerSec = *prof.MaxRequestsPerSec
+	}
+
+	policyVersion := defaultPolicyVersion
+	if prof != nil && prof.PolicyVersion != nil {
+		policyVersion = strings.TrimSpace(*prof.PolicyVersion)
+		if policyVersion == "" {
+			fmt.Fprintln(stderr, "ares-cli: policy_version must not be empty")
+			return exitDeny
+		}
 	}
 
 	scopeID, intentID, executionID, err := newIdentifiers()
@@ -180,7 +268,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		AuthorizedTargets: authorized,
 		ExcludedTargets:   excluded,
 		AllowedPorts:      ports,
-		ExpiresAtUnix:     now.Add(time.Duration(cfg.ttlSeconds) * time.Second).Unix(),
+		MaxRequestsPerSec: uint32(maxRequestsPerSec),
+		ExpiresAtUnix:     now.Add(time.Duration(ttlSeconds) * time.Second).Unix(),
 		IssuerKeyId:       issuerKeyID,
 		PolicyVersion:     policyVersion,
 	}
@@ -203,11 +292,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 		intent.Request = &edgev1.Intent_Portscan{Portscan: &edgev1.PortScanRequest{Target: reqTarget, Ports: ports}}
 	}
 
-	allowedCaps := map[edgev1.Capability]bool{
-		edgev1.Capability_CAP_RECON_DNS:      true,
-		edgev1.Capability_CAP_RECON_HTTP:     true,
-		edgev1.Capability_CAP_RECON_PORTSCAN: true,
-	}
 	ring := policy.NewStaticKeyRing(map[string]ed25519.PublicKey{issuerKeyID: pub})
 	decision := policy.Evaluate(policy.EvalInput{
 		Intent:              intent,
@@ -295,20 +379,50 @@ func parseCapability(name, flagName string) (edgev1.Capability, error) {
 	return cap, nil
 }
 
-func splitList(raw, flagName string) ([]string, error) {
-	if strings.TrimSpace(raw) == "" {
-		return nil, nil
+func parseCapabilityList(names []string, fieldName string) (map[edgev1.Capability]bool, error) {
+	caps := make(map[edgev1.Capability]bool)
+	for _, name := range names {
+		cap, err := parseCapability(name, fieldName)
+		if err != nil {
+			return nil, err
+		}
+		caps[cap] = true
 	}
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, part := range parts {
-		normalized := strings.ToLower(strings.TrimSpace(part))
+	return caps, nil
+}
+
+func normalizeList(values []string, label string) ([]string, error) {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		normalized := strings.ToLower(strings.TrimSpace(value))
 		if normalized == "" {
-			return nil, fmt.Errorf("-%s contains an empty entry", flagName)
+			return nil, fmt.Errorf("%s contains an empty entry", label)
 		}
 		out = append(out, normalized)
 	}
 	return out, nil
+}
+
+func splitList(raw, flagName string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	return normalizeList(strings.Split(raw, ","), "-"+flagName)
+}
+
+func resolveList(flagSet bool, flagRaw, flagName string, profileValues []string, fieldName string) ([]string, error) {
+	if flagSet {
+		values, err := splitList(flagRaw, flagName)
+		if err != nil {
+			return nil, err
+		}
+		return dedupe(values), nil
+	}
+	values, err := normalizeList(profileValues, fieldName)
+	if err != nil {
+		return nil, err
+	}
+	return dedupe(values), nil
 }
 
 func parsePorts(raw string) ([]uint32, error) {
@@ -329,6 +443,24 @@ func parsePorts(raw string) ([]uint32, error) {
 		ports = append(ports, uint32(port))
 	}
 	return ports, nil
+}
+
+func parseProfilePorts(values []int) ([]uint32, error) {
+	ports := make([]uint32, 0, len(values))
+	for _, port := range values {
+		if port < 1 || port > 65535 {
+			return nil, fmt.Errorf("allowed_ports: port %d out of range 1..65535", port)
+		}
+		ports = append(ports, uint32(port))
+	}
+	return dedupe(ports), nil
+}
+
+func resolvePorts(flagSet bool, flagRaw string, profileValues []int) ([]uint32, error) {
+	if flagSet {
+		return parsePorts(flagRaw)
+	}
+	return parseProfilePorts(profileValues)
 }
 
 func validateTarget(raw string, cap edgev1.Capability) (requestTarget string, err error) {
@@ -401,4 +533,17 @@ func randomID() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
+}
+
+func dedupe[T comparable](values []T) []T {
+	seen := make(map[T]struct{}, len(values))
+	out := make([]T, 0, len(values))
+	for _, value := range values {
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	return out
 }
