@@ -294,18 +294,18 @@ func TestPushFailsClosedOnSinkError(t *testing.T) {
 	chainFile := filepath.Join(dir, "evidence.log")
 	writeEvidenceLog(t, chainFile, 2)
 
-	t.Run("no adapter linked", func(t *testing.T) {
+	t.Run("s3worm default adapter fails closed", func(t *testing.T) {
 		out := filepath.Join(dir, "bundle-no-adapter.json")
 		args := setOut(pushArgs(dir, "evidence", chainFile,
 			"-sink", "s3worm", "-sink-bucket", "worm-bucket", "-retention", "24h"), out)
-		expectExit(t, "push with unlinked s3worm adapter", run(args, os.Stdout, os.Stderr), exitFail)
+		expectExit(t, "push with unconfigured s3worm adapter", run(args, os.Stdout, os.Stderr), exitFail)
 		if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("no bundle may be written on sink refusal, got %v", err)
 		}
 	})
 
 	t.Run("put error", func(t *testing.T) {
-		newObjectLockClient = func(bucket string) (anchor.ObjectLockClient, error) {
+		newObjectLockClient = func(cfg *anchorConfig) (anchor.ObjectLockClient, error) {
 			return &failingWormClient{}, nil
 		}
 		t.Cleanup(func() { newObjectLockClient = defaultObjectLockClient })
@@ -327,7 +327,7 @@ func TestPushAndVerifyS3WormWithInjectedClient(t *testing.T) {
 	writeEvidenceLog(t, chainFile, 2)
 
 	fake := newFakeWormForAnchor()
-	newObjectLockClient = func(bucket string) (anchor.ObjectLockClient, error) {
+	newObjectLockClient = func(cfg *anchorConfig) (anchor.ObjectLockClient, error) {
 		return fake, nil
 	}
 	t.Cleanup(func() { newObjectLockClient = defaultObjectLockClient })
