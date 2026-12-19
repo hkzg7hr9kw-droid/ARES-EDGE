@@ -1,0 +1,56 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Fail if private keys or demo artifacts are tracked
+        run: |
+          tracked=$(git ls-files)
+          leaks=$(printf '%s\n' "$tracked" | grep -E '(^|/)(\.local-demo/|keys/|approvals/|local-pki/)' || true)
+          secrets=$(printf '%s\n' "$tracked" | grep -E '\.(pem|key|p12|pfx)$' || true)
+          if [ -n "$leaks" ] || [ -n "$secrets" ]; then
+            echo "ERROR: key material or demo artifacts are tracked in git:"
+            printf '%s\n%s\n' "$leaks" "$secrets"
+            exit 1
+          fi
+
+      - name: Check gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (race detector)
+        run: go test -race -count=1 ./...

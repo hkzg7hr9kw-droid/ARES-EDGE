@@ -45,6 +45,12 @@ type Config struct {
 	Executors map[edgev1.Capability]Executor
 	// Now overrides the UTC clock (tests); nil uses time.Now.
 	Now func() time.Time
+	// KillPubKeys pins the Ed25519 operator keys allowed to send
+	// EmergencyKill frames, keyed by key ID. When non-empty, every kill
+	// must carry a valid, non-replayed signed envelope (edge/kill.go) or
+	// it is dropped unverified; when empty, any mTLS-authenticated peer
+	// may kill (development mode — production must pin keys).
+	KillPubKeys map[string]ed25519.PublicKey
 }
 
 // Server implements edgev1.PipeTransportServer by composing the frozen
@@ -65,6 +71,8 @@ type Server struct {
 	provider    *pipe.CertProvider
 	tlsConfig   *tls.Config
 	execTimeout time.Duration
+	killKeys    map[string]ed25519.PublicKey
+	killNonces  *nonceCache
 
 	// OnDroppedFrame observes frames dropped by the epoch/sequence gates.
 	OnDroppedFrame func(plane string, epoch, seq uint64, reason error)
@@ -129,6 +137,8 @@ func NewServer(cfg Config) (*Server, error) {
 		provider:    provider,
 		tlsConfig:   tlsConfig,
 		execTimeout: execTimeout,
+		killKeys:    cfg.KillPubKeys,
+		killNonces:  newNonceCache(),
 		sessions:    make(map[string]*pipe.SessionGate),
 	}, nil
 }
@@ -240,6 +250,12 @@ func (s *Server) ControlStream(srv edgev1.PipeTransport_ControlStreamServer) err
 			continue
 		}
 		if kill := in.GetKill(); kill != nil {
+			if len(s.killKeys) > 0 {
+				if verr := verifySignedKill(kill.GetDetail(), s.ServerID, s.killKeys, s.now(), s.killNonces); verr != nil {
+					s.drop("kill", in.GetEpoch(), in.GetSequence(), verr)
+					continue
+				}
+			}
 			s.state.Kill(kill.GetReason(), kill.GetDetail())
 			continue
 		}

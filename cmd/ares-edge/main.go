@@ -60,6 +60,7 @@ type edgeConfig struct {
 	keyFile        string
 	allowedCapsRaw string
 	issuerKeyFiles stringList
+	killKeyFiles   stringList
 	execTimeout    time.Duration
 }
 
@@ -74,6 +75,7 @@ func parseArgs(args []string, stderr io.Writer) (*edgeConfig, error) {
 	fs.StringVar(&cfg.keyFile, "key-file", "", "PEM file with this edge's private key (required)")
 	fs.StringVar(&cfg.allowedCapsRaw, "allowed-caps", "", "comma-separated capabilities this edge may execute: dns,http,portscan (required)")
 	fs.Var(&cfg.issuerKeyFiles, "issuer-pubkey-file", "scope issuer public key as key_id=path (repeatable; at least one required)")
+	fs.Var(&cfg.killKeyFiles, "kill-pubkey-file", "operator kill public key as key_id=path (repeatable; when set, EmergencyKill frames must carry a valid signed envelope)")
 	fs.DurationVar(&cfg.execTimeout, "exec-timeout", 5*time.Second, "per-execution timeout (default 5s)")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -140,6 +142,24 @@ func buildServer(cfg *edgeConfig, stderr io.Writer) (*edge.Server, error) {
 		return nil, fmt.Errorf("read -key-file: %w", err)
 	}
 
+	killKeys := make(map[string]ed25519.PublicKey)
+	for _, spec := range cfg.killKeyFiles {
+		keyID, path, found := strings.Cut(spec, "=")
+		keyID = strings.TrimSpace(keyID)
+		path = strings.TrimSpace(path)
+		if !found || keyID == "" || path == "" {
+			return nil, fmt.Errorf("-kill-pubkey-file must be key_id=path, got %q", spec)
+		}
+		if _, exists := killKeys[keyID]; exists {
+			return nil, fmt.Errorf("-kill-pubkey-file: duplicate key_id %q", keyID)
+		}
+		pub, err := loadEd25519PublicKey(path)
+		if err != nil {
+			return nil, fmt.Errorf("-kill-pubkey-file %s: %w", keyID, err)
+		}
+		killKeys[keyID] = pub
+	}
+
 	issuerKeys := make(map[string]ed25519.PublicKey)
 	for _, spec := range cfg.issuerKeyFiles {
 		keyID, path, found := strings.Cut(spec, "=")
@@ -168,6 +188,7 @@ func buildServer(cfg *edgeConfig, stderr io.Writer) (*edge.Server, error) {
 		KeyPEM:      keyPEM,
 		AllowedCaps: allowedCaps,
 		IssuerKeys:  issuerKeys,
+		KillPubKeys: killKeys,
 		ExecTimeout: cfg.execTimeout,
 	})
 }
