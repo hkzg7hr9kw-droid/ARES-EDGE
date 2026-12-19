@@ -46,15 +46,33 @@ const (
 // hash (cmd/ares-kill killAuditGenesis).
 const killAuditGenesis = "0000000000000000000000000000000000000000000000000000000000000000"
 
-// newObjectLockClient is the injection seam for a real S3 Object Lock
-// adapter. No adapter is linked into this build: -sink s3worm fails closed
-// here rather than silently falling back to local-only. Tests override this
-// variable with a fake and restore defaultObjectLockClient; a future build
-// may link a production adapter.
+// newObjectLockClient is the injection seam for the S3 Object Lock
+// transport. The default builds a transport-hardened HTTPS client (TLS 1.3
+// only, no proxy, no redirects, SSRF guards, SigV4) and fails closed unless
+// an explicit -s3-endpoint (or ARES_ANCHOR_S3_ENDPOINT), a region, and
+// credentials (ARES_ANCHOR_S3_ACCESS_KEY_ID / ARES_ANCHOR_S3_SECRET_ACCESS_KEY)
+// are all present. Tests override this variable with a fake and restore
+// defaultObjectLockClient.
 var newObjectLockClient = defaultObjectLockClient
 
-func defaultObjectLockClient(bucket string) (anchor.ObjectLockClient, error) {
-	return nil, fmt.Errorf("no S3 Object Lock client adapter is linked into this build; -sink s3worm is unavailable (bucket %q)", bucket)
+func defaultObjectLockClient(cfg *anchorConfig) (anchor.ObjectLockClient, error) {
+	endpoint := cfg.s3Endpoint
+	if strings.TrimSpace(endpoint) == "" {
+		endpoint = os.Getenv(s3EndpointEnv)
+	}
+	region := cfg.s3Region
+	if strings.TrimSpace(region) == "" {
+		region = os.Getenv(s3RegionEnv)
+	}
+	accessKeyID := os.Getenv(s3KeyEnv)
+	secretAccessKey := os.Getenv(s3SecretEnv)
+	return newHardenedS3ObjectLockClient(s3AdapterConfig{
+		Endpoint:        endpoint,
+		Region:          region,
+		Bucket:          cfg.sinkBucket,
+		AccessKeyID:     accessKeyID,
+		SecretAccessKey: secretAccessKey,
+	})
 }
 
 func main() {
@@ -72,6 +90,8 @@ type anchorConfig struct {
 	sinkRoot   string
 	sinkBucket string
 	sinkPrefix string
+	s3Endpoint string
+	s3Region   string
 	retention  time.Duration
 	keyFile    string
 	keyID      string
@@ -94,6 +114,8 @@ func parseArgs(args []string, stderr io.Writer) (*anchorConfig, error) {
 	fs.StringVar(&cfg.sinkRoot, "sink-root", "", "file sink root directory (required for -sink file)")
 	fs.StringVar(&cfg.sinkBucket, "sink-bucket", "", "WORM bucket name (required for -sink s3worm)")
 	fs.StringVar(&cfg.sinkPrefix, "sink-prefix", "", "object key prefix inside the WORM bucket (optional for -sink s3worm)")
+	fs.StringVar(&cfg.s3Endpoint, "s3-endpoint", "", "pinned HTTPS S3 endpoint origin for -sink s3worm (e.g. https://s3.us-east-1.amazonaws.com; falls back to ARES_ANCHOR_S3_ENDPOINT)")
+	fs.StringVar(&cfg.s3Region, "s3-region", "", "S3 region for -sink s3worm SigV4 signing (falls back to ARES_ANCHOR_S3_REGION)")
 	fs.DurationVar(&cfg.retention, "retention", 0, "Object Lock COMPLIANCE retention for -sink s3worm pushes (must be > 0)")
 	fs.StringVar(&cfg.keyFile, "key-file", "", "anchor signer Ed25519 private key, PKCS#8 PEM (required for -push; never reuse kill/planner keys)")
 	fs.StringVar(&cfg.keyID, "key-id", "", "anchor signer key ID (required for -push)")
@@ -363,7 +385,7 @@ func buildSink(cfg *anchorConfig) (anchor.InclusionVerifier, error) {
 	case "file":
 		return anchor.NewFileSink(cfg.sinkRoot)
 	case "s3worm":
-		client, err := newObjectLockClient(cfg.sinkBucket)
+		client, err := newObjectLockClient(cfg)
 		if err != nil {
 			return nil, err
 		}
