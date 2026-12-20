@@ -65,12 +65,18 @@ func validateResolvedIPs(ips []net.IP, sc *edgev1.SignedScope) error {
 // targets included) and re-validates every redirect hop against the signed
 // scope. Test hooks are unexported; production transport construction is
 // internal and cannot be injected.
+//
+// All configuration is unexported and fixed at construction (G2): the
+// broker, timeout, and keyring cannot be swapped or weakened after
+// NewHTTPExecutor returns, so a constructed executor cannot be silently
+// re-pointed at a different (or nil) broker or given an unbounded timeout.
 type HTTPExecutor struct {
-	Broker  *Broker
-	Timeout time.Duration
+	broker  *Broker
+	timeout time.Duration
 
 	// ring is the trusted scope-signing keyring (R4). Verification is
-	// constructed internally from it; there is no injectable verifier.
+	// constructed internally from it; there is no injectable verifier and
+	// no setter, so it is immutable from the executor's perspective.
 	ring    policy.KeyRing
 	resolve func(ctx context.Context, host string) ([]net.IP, error)
 	dial    func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -91,8 +97,20 @@ type HTTPExecutor struct {
 // API change (R4): NewHTTPExecutor(b, timeout, ScopeVerifier) →
 // NewHTTPExecutor(b, timeout, policy.KeyRing); ScopeVerifier and
 // NewPolicyScopeVerifier are removed.
-func NewHTTPExecutor(b *Broker, timeout time.Duration, ring policy.KeyRing) *HTTPExecutor {
-	e := &HTTPExecutor{Broker: b, Timeout: timeout, ring: ring}
+//
+// API change (G2): the constructor now returns an error and rejects a nil
+// broker or a non-positive timeout instead of building an executor that
+// would panic or run unbounded at Execute time. A nil keyring is still
+// accepted here and makes Execute fail closed (unchanged R4 behavior), so
+// the keyring guard remains exercised at execution admission.
+func NewHTTPExecutor(b *Broker, timeout time.Duration, ring policy.KeyRing) (*HTTPExecutor, error) {
+	if b == nil {
+		return nil, fmt.Errorf("%w: HTTP executor requires a non-nil broker", ErrLeaseInvalid)
+	}
+	if timeout <= 0 {
+		return nil, fmt.Errorf("%w: HTTP executor requires a positive timeout, got %v", ErrEgressDenied, timeout)
+	}
+	e := &HTTPExecutor{broker: b, timeout: timeout, ring: ring}
 	e.resolve = func(ctx context.Context, host string) ([]net.IP, error) {
 		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil {
@@ -110,7 +128,7 @@ func NewHTTPExecutor(b *Broker, timeout time.Duration, ring policy.KeyRing) *HTT
 	// signed private lab targets (F3).
 	dialer := &net.Dialer{Timeout: timeout}
 	e.dial = dialer.DialContext
-	return e
+	return e, nil
 }
 
 // dialPinned resolves host, validates every answer against the scope, and
@@ -166,9 +184,30 @@ func (e *HTTPExecutor) redirectPolicy(req *http.Request, via []*http.Request) er
 }
 
 // Execute performs the outbound HTTP request for an admitted CAP_RECON_HTTP
-// intent under a live lease. Order is fail-closed: authorization gate, lease
-// single-use consumption, strict target validation, DNS pre-resolution with
-// forbidden-class rejection, then the guarded request itself.
+// intent under a live lease.
+//
+// Order (G2): safe preflight first — intent snapshot, scope-signature
+// verification, capability/method checks, strict target validation, DNS
+// pre-resolution with forbidden-class rejection, request/header
+// construction — then Broker.CommitExecution as the SOLE
+// authorization-and-consumption operation, immediately before the outbound
+// request is initiated. There is no AuthorizeExecution+Consume path:
+// CommitExecution revalidates binding, policy generation, revocation,
+// health, current scope, deadline, and context and consumes the lease in
+// one critical section, so a kill, revocation, generation advance, expiry,
+// or cancellation landing during preflight still prevents any outbound
+// request. A preflight failure does not consume the lease (it stays Active
+// until its deadline); a commit failure likewise emits nothing.
+//
+// Redirect semantics: the single commit authorizes one execution, meaning
+// the initial request plus its redirect chain (bounded by maxRedirectHops
+// and the client timeout). Every hop is re-validated against the signed
+// scope and dialed pinned, but hops do not re-commit or re-consume the
+// lease — it is already terminally Consumed. Consequently a revocation or
+// generation advance after the commit does not stop an in-flight redirect
+// chain; that is the documented commit≠emission limitation (revocation is
+// not linearized against commit — integration gate G1), bounded here by
+// hop count, per-hop scope revalidation, and timeout.
 func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent, lease *Lease) (*http.Response, error) {
 	// F5: snapshot BEFORE any authorization, verification, resolution, or
 	// async work; every check and the executed request use only the clone,
@@ -192,12 +231,6 @@ func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent, lease
 	}
 	if method != "GET" && method != "HEAD" {
 		return nil, fmt.Errorf("%w: HTTP method %q not in {GET, HEAD}", ErrEgressDenied, req.GetMethod())
-	}
-	if err := e.Broker.AuthorizeExecution(lease, intent); err != nil {
-		return nil, fmt.Errorf("%s: %v", reasonDenyLeaseInvalid, err)
-	}
-	if !lease.Consume() {
-		return nil, fmt.Errorf("%s: %w: lease could not be consumed exactly once", reasonDenyLeaseInvalid, ErrLeaseInvalid)
 	}
 	sc := intent.GetScope()
 	if err := ValidateHTTPTarget(req.GetUrl(), sc); err != nil {
@@ -238,7 +271,7 @@ func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent, lease
 	// scope-validated IPs (no rebinding gap, redirect hops included).
 	// Tests may inject resolve/dial seams only, never a whole client.
 	client := &http.Client{
-		Timeout: e.Timeout,
+		Timeout: e.timeout,
 		Transport: &http.Transport{
 			Proxy:               nil, // never honor proxy env vars (F4)
 			DialContext:         e.dialPinned(sc),
@@ -246,6 +279,12 @@ func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent, lease
 			MaxIdleConnsPerHost: -1,
 		},
 		CheckRedirect: e.redirectPolicy,
+	}
+	// G2 commit gate: the sole authorization-and-consumption point, after
+	// all preflight and immediately before the outbound request. If this
+	// fails, nothing has been sent and nothing will be.
+	if err := e.broker.CommitExecution(ctx, lease, intent); err != nil {
+		return nil, fmt.Errorf("%s: %v", reasonDenyLeaseInvalid, err)
 	}
 	resp, err := client.Do(outReq)
 	if err != nil {

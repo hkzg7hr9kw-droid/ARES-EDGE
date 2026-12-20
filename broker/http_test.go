@@ -9,12 +9,24 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"ares/policy"
 	edgev1 "ares/proto/ares/edge/v1"
 )
+
+// mustHTTPExecutor builds an executor or fails the test (G2 constructor
+// returns an error for nil broker / non-positive timeout).
+func mustHTTPExecutor(t *testing.T, b *Broker, timeout time.Duration, ring policy.KeyRing) *HTTPExecutor {
+	t.Helper()
+	e, err := NewHTTPExecutor(b, timeout, ring)
+	if err != nil {
+		t.Fatalf("NewHTTPExecutor: %v", err)
+	}
+	return e
+}
 
 func TestValidateHTTPTarget(t *testing.T) {
 	sc := &edgev1.SignedScope{
@@ -59,7 +71,7 @@ func TestRedirectPolicyRevalidatesEveryHop(t *testing.T) {
 		AuthorizedTargets: []string{"api.example.test"},
 		AllowedPorts:      []uint32{80, 443},
 	}
-	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second, testKeyRing())
+	e := mustHTTPExecutor(t, New(&mockState{healthy: true}), time.Second, testKeyRing())
 	first, _ := http.NewRequest("GET", "http://api.example.test/a", nil)
 	first = first.WithContext(context.WithValue(context.Background(), scopeContextKey{}, sc))
 
@@ -107,7 +119,7 @@ func startMockEgressWithScope(t *testing.T, sc *edgev1.SignedScope, handler http
 		healthy: true,
 	}
 	b := New(state)
-	e := NewHTTPExecutor(b, 2*time.Second, testKeyRing())
+	e := mustHTTPExecutor(t, b, 2*time.Second, testKeyRing())
 	e.resolve = func(ctx context.Context, host string) ([]net.IP, error) {
 		if host == "api.example.test" {
 			return []net.IP{net.ParseIP("93.184.216.34")}, nil
@@ -245,7 +257,7 @@ func TestRedirectPolicyStripsSensitiveHeadersOnHostChange(t *testing.T) {
 		AuthorizedTargets: []string{"api.example.test", "mirror.example.test"},
 		AllowedPorts:      []uint32{80, 443},
 	}
-	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second, testKeyRing())
+	e := mustHTTPExecutor(t, New(&mockState{healthy: true}), time.Second, testKeyRing())
 	first, _ := http.NewRequest("GET", "http://api.example.test/a", nil)
 	first = first.WithContext(context.WithValue(context.Background(), scopeContextKey{}, sc))
 	first.Header.Set("Authorization", "Bearer secret")
@@ -303,7 +315,7 @@ func TestRedirectPolicyRejectsDowngrade(t *testing.T) {
 		AuthorizedTargets: []string{"api.example.test"},
 		AllowedPorts:      []uint32{80, 443},
 	}
-	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second, testKeyRing())
+	e := mustHTTPExecutor(t, New(&mockState{healthy: true}), time.Second, testKeyRing())
 	first, _ := http.NewRequest("GET", "https://api.example.test/a", nil)
 	first = first.WithContext(context.WithValue(context.Background(), scopeContextKey{}, sc))
 	first.Header.Set("Authorization", "Bearer secret")
@@ -365,7 +377,7 @@ func TestExecuteExplicitPrivateTargetRealTransport(t *testing.T) {
 			healthy: true,
 		}
 		b := New(state)
-		e := NewHTTPExecutor(b, 2*time.Second, testKeyRing())
+		e := mustHTTPExecutor(t, b, 2*time.Second, testKeyRing())
 		intent := &edgev1.Intent{
 			IntentId:   "int-lab-1",
 			Capability: edgev1.Capability_CAP_RECON_HTTP,
@@ -395,7 +407,7 @@ func TestExecuteExplicitPrivateTargetRealTransport(t *testing.T) {
 	sc := mkScope("lab.example.test")
 	state := &mockState{scopes: map[string]*edgev1.SignedScope{sc.GetScopeId(): sc}, revoked: map[string]bool{}, nowUTC: 1800000000, healthy: true}
 	b := New(state)
-	e := NewHTTPExecutor(b, 2*time.Second, testKeyRing())
+	e := mustHTTPExecutor(t, b, 2*time.Second, testKeyRing())
 	e.resolve = func(_ context.Context, _ string) ([]net.IP, error) {
 		return []net.IP{net.ParseIP("127.0.0.1")}, nil
 	}
@@ -411,5 +423,190 @@ func TestExecuteExplicitPrivateTargetRealTransport(t *testing.T) {
 	}
 	if _, err := e.Execute(context.Background(), intent, lease); err == nil {
 		t.Fatal("private address via authorized hostname must be blocked")
+	}
+}
+
+// G2: constructor rejects nil broker and non-positive timeout; a nil
+// keyring still constructs (Execute fails closed, R4 behavior unchanged).
+func TestNewHTTPExecutorValidation(t *testing.T) {
+	b := New(&mockState{healthy: true})
+	if e, err := NewHTTPExecutor(nil, time.Second, testKeyRing()); err == nil || e != nil {
+		t.Fatalf("nil broker must be rejected, got e=%v err=%v", e, err)
+	}
+	for _, timeout := range []time.Duration{0, -time.Second} {
+		if e, err := NewHTTPExecutor(b, timeout, testKeyRing()); err == nil || e != nil {
+			t.Fatalf("timeout %v must be rejected, got e=%v err=%v", timeout, e, err)
+		}
+	}
+	if _, err := NewHTTPExecutor(b, time.Second, nil); err != nil {
+		t.Fatalf("nil keyring must still construct (Execute fails closed): %v", err)
+	}
+	if _, err := NewHTTPExecutor(b, time.Second, testKeyRing()); err != nil {
+		t.Fatalf("valid construction must succeed: %v", err)
+	}
+}
+
+// g2Setup builds a recording server, broker, and executor whose resolve
+// hook runs mutate (once, during preflight, after snapshot/signature/
+// target validation and before the commit gate) and then returns a public
+// IP; dial is redirected to the recording server.
+type g2Harness struct {
+	lease  *Lease
+	cancel context.CancelFunc
+}
+
+func g2Setup(t *testing.T, mutate func(b *Broker, state *mockState, lease *Lease, cancel context.CancelFunc)) (*Broker, *HTTPExecutor, *edgev1.SignedScope, *atomic.Int64, *g2Harness) {
+	t.Helper()
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, "ok")
+	}))
+	t.Cleanup(srv.Close)
+	sc := signedScope(t, "scope-g2-1", 25)
+	state := &mockState{
+		scopes:  map[string]*edgev1.SignedScope{sc.GetScopeId(): sc},
+		revoked: map[string]bool{},
+		nowUTC:  1800000000,
+		healthy: true,
+	}
+	b := New(state)
+	e := mustHTTPExecutor(t, b, 2*time.Second, testKeyRing())
+	srvHost, srvPort, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	e.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", net.JoinHostPort(srvHost, srvPort))
+	}
+	// The mutation closure needs the lease and cancel func, which exist
+	// only after Dispatch; the test wires them through the harness.
+	h := &g2Harness{}
+	e.resolve = func(ctx context.Context, host string) ([]net.IP, error) {
+		if mutate != nil && h.lease != nil {
+			mutate(b, state, h.lease, h.cancel)
+		}
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
+	}
+	return b, e, sc, &hits, h
+}
+
+// G2 regression: kill / revocation / generation advance / expiry /
+// cancellation landing during preflight (inside resolve, i.e. after the
+// old AuthorizeExecution+Consume point and before the commit gate) must
+// fail Execute with zero outbound requests and no lease consumption.
+// Reverting Execute to Authorize+Consume before preflight makes every
+// subtest fail: the lease would already be consumed and the request sent.
+func TestExecuteCommitGateBlocksPreflightMutations(t *testing.T) {
+	cases := []struct {
+		name   string
+		ttl    time.Duration
+		mutate func(b *Broker, state *mockState, lease *Lease, cancel context.CancelFunc)
+	}{
+		{"kill", time.Minute, func(b *Broker, _ *mockState, lease *Lease, _ context.CancelFunc) {
+			b.killLease(lease, "emergency kill during preflight")
+		}},
+		{"revoke", time.Minute, func(_ *Broker, state *mockState, lease *Lease, _ context.CancelFunc) {
+			state.mu.Lock()
+			state.revoked[lease.ScopeID()] = true
+			state.mu.Unlock()
+		}},
+		{"generation", time.Minute, func(b *Broker, _ *mockState, _ *Lease, _ context.CancelFunc) {
+			b.SetPolicyGeneration(b.PolicyGeneration() + 1)
+		}},
+		{"expiry", 50 * time.Millisecond, func(_ *Broker, _ *mockState, _ *Lease, _ context.CancelFunc) {
+			time.Sleep(150 * time.Millisecond) // deadline passes during preflight
+		}},
+		{"cancel", time.Minute, func(_ *Broker, _ *mockState, _ *Lease, cancel context.CancelFunc) {
+			cancel()
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, e, sc, hits, h := g2Setup(t, tc.mutate)
+			intent := httpIntent(sc)
+			lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), tc.ttl)
+			if err != nil {
+				t.Fatalf("Dispatch: %v", err)
+			}
+			if tc.name == "expiry" {
+				// Isolate the synchronous commit deadline check from the
+				// watchdog, as in the commit-gate deadline test.
+				lease.state.stopWatchdog()
+				select {
+				case <-lease.state.watchdogDone:
+				case <-time.After(5 * time.Second):
+					t.Fatal("watchdog did not exit after stop")
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			h.lease, h.cancel = lease, cancel
+			resp, err := e.Execute(ctx, intent, lease)
+			if err == nil {
+				DrainAndClose(resp)
+				t.Fatalf("%s during preflight must fail Execute", tc.name)
+			}
+			if got := hits.Load(); got != 0 {
+				t.Fatalf("%s during preflight: %d outbound requests, want 0", tc.name, got)
+			}
+			if lease.state.lifecycle.Load() == leaseConsumed {
+				t.Fatalf("%s during preflight consumed the lease", tc.name)
+			}
+		})
+	}
+	// Happy path: no mutation, exactly one outbound request, lease consumed.
+	t.Run("happy", func(t *testing.T) {
+		b, e, sc, hits, h := g2Setup(t, nil)
+		intent := httpIntent(sc)
+		lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
+		if err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		h.lease = lease
+		resp, err := e.Execute(context.Background(), intent, lease)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		DrainAndClose(resp)
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("happy path: %d outbound requests, want exactly 1", got)
+		}
+		if lease.state.lifecycle.Load() != leaseConsumed {
+			t.Fatal("happy path must consume the lease exactly once")
+		}
+	})
+}
+
+// G2 semantics: a preflight failure (private resolution) does not consume
+// the lease; once preflight passes, the same lease commits and executes
+// exactly once.
+func TestExecutePreflightFailureLeavesLeaseActive(t *testing.T) {
+	b, e, sc, hits, _ := g2Setup(t, nil)
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	e.resolve = func(_ context.Context, _ string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("10.0.0.5")}, nil
+	}
+	if _, err := e.Execute(context.Background(), intent, lease); err == nil {
+		t.Fatal("private resolution must fail preflight")
+	}
+	if hits.Load() != 0 {
+		t.Fatal("preflight failure sent an outbound request")
+	}
+	if lease.state.lifecycle.Load() != leaseActive {
+		t.Fatal("preflight failure must leave the lease Active")
+	}
+	e.resolve = func(_ context.Context, _ string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
+	}
+	resp, err := e.Execute(context.Background(), intent, lease)
+	if err != nil {
+		t.Fatalf("Execute after preflight recovery: %v", err)
+	}
+	DrainAndClose(resp)
+	if hits.Load() != 1 {
+		t.Fatalf("recovered execution: %d outbound requests, want exactly 1", hits.Load())
 	}
 }

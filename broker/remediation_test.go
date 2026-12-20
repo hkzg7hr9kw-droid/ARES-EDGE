@@ -145,7 +145,7 @@ func TestExecuteSnapshotImmuneToCallerMutation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := NewHTTPExecutor(b, 2*time.Second, testKeyRing())
+	e := mustHTTPExecutor(t, b, 2*time.Second, testKeyRing())
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
@@ -166,7 +166,12 @@ func TestExecuteSnapshotImmuneToCallerMutation(t *testing.T) {
 	<-entered // resolution blocked; snapshot already taken
 	intent.GetHttp().Url = base + "/mutated"
 	intent.GetHttp().Headers["X-Test"] = "mutated"
-	intent.GetScope().AuthorizedTargets = []string{"10.0.0.1"}
+	// Replace (not mutate in place) the caller's scope: intent.Scope is
+	// the same object registered in provider state, so mutating it in
+	// place would be a provider-side scope rotation, which the G2 commit
+	// gate now correctly rejects fail-closed. Caller-side replacement
+	// must not affect the entry snapshot.
+	intent.Scope = &edgev1.SignedScope{ScopeId: sc.GetScopeId(), AuthorizedTargets: []string{"10.0.0.1"}}
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatalf("snapshot execution must succeed: %v", err)
@@ -193,14 +198,14 @@ func TestExecuteScopeVerifierGuard(t *testing.T) {
 		}
 		return err
 	}
-	if err := run(NewHTTPExecutor(b, time.Second, nil), remediationIntent(sc, base+"/x")); err == nil ||
+	if err := run(mustHTTPExecutor(t, b, time.Second, nil), remediationIntent(sc, base+"/x")); err == nil ||
 		!strings.Contains(err.Error(), "keyring unconfigured") {
 		t.Fatalf("nil keyring must fail closed, got %v", err)
 	}
 	_, wrongPriv, _ := ed25519.GenerateKey(nilReader{})
 	wrong := policy.NewStaticKeyRing(map[string]ed25519.PublicKey{
 		"human-key-1": wrongPriv.Public().(ed25519.PublicKey)})
-	if err := run(NewHTTPExecutor(b, time.Second, wrong), remediationIntent(sc, base+"/x")); err == nil ||
+	if err := run(mustHTTPExecutor(t, b, time.Second, wrong), remediationIntent(sc, base+"/x")); err == nil ||
 		!strings.Contains(err.Error(), "scope verification failed") {
 		t.Fatalf("wrong-key keyring must fail closed, got %v", err)
 	}
@@ -209,14 +214,14 @@ func TestExecuteScopeVerifierGuard(t *testing.T) {
 	tampered := remediationIntent(sc, base+"/x")
 	sc.AuthorizedTargets = append(sc.AuthorizedTargets, "10.0.0.1")
 	state.scopes[sc.GetScopeId()] = sc
-	if err := run(NewHTTPExecutor(b, time.Second, testKeyRing()), tampered); err == nil ||
+	if err := run(mustHTTPExecutor(t, b, time.Second, testKeyRing()), tampered); err == nil ||
 		!strings.Contains(err.Error(), "scope verification failed") {
 		t.Fatalf("tampered scope must fail signature verification, got %v", err)
 	}
 	// Unknown key ID: keyring without the scope's issuer fails closed.
 	unknown := policy.NewStaticKeyRing(map[string]ed25519.PublicKey{
 		"someone-else": testPriv.Public().(ed25519.PublicKey)})
-	if err := run(NewHTTPExecutor(b, time.Second, unknown), remediationIntent(sc, base+"/x")); err == nil ||
+	if err := run(mustHTTPExecutor(t, b, time.Second, unknown), remediationIntent(sc, base+"/x")); err == nil ||
 		!strings.Contains(err.Error(), "scope verification failed") {
 		t.Fatalf("unknown key ID must fail closed, got %v", err)
 	}
@@ -224,7 +229,7 @@ func TestExecuteScopeVerifierGuard(t *testing.T) {
 	badSig := remediationIntent(sc, base+"/x")
 	badSig.Scope.Signature = make([]byte, ed25519.SignatureSize)
 	state.scopes[sc.GetScopeId()] = badSig.Scope
-	if err := run(NewHTTPExecutor(b, time.Second, testKeyRing()), badSig); err == nil ||
+	if err := run(mustHTTPExecutor(t, b, time.Second, testKeyRing()), badSig); err == nil ||
 		!strings.Contains(err.Error(), "scope verification failed") {
 		t.Fatalf("invalid signature must fail closed, got %v", err)
 	}
