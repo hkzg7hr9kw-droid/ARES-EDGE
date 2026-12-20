@@ -317,6 +317,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
 		return exitDeny
 	}
+	if cap == edgev1.Capability_CAP_RECON_HTTP && len(ports) == 0 {
+		// The operator explicitly named the target URL; sign exactly its
+		// port (scheme default when implicit) rather than an empty
+		// allowed_ports that destination enforcement would deny. A profile
+		// or -ports value, when present, always wins.
+		if parsed, err := url.Parse(reqTarget); err == nil {
+			portStr := parsed.Port()
+			if portStr == "" {
+				if parsed.Scheme == "https" {
+					portStr = "443"
+				} else {
+					portStr = "80"
+				}
+			}
+			if n, err := strconv.ParseUint(portStr, 10, 32); err == nil && n > 0 {
+				ports = []uint32{uint32(n)}
+			}
+		}
+	}
 	if cap == edgev1.Capability_CAP_RECON_PORTSCAN && len(ports) == 0 {
 		fmt.Fprintln(stderr, "ares-cli: -ports is required and must not be empty when -cap portscan is selected")
 		return exitDeny

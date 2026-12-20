@@ -221,7 +221,7 @@ func TestExecuteBlocksPrivateResolution(t *testing.T) {
 		t.Fatalf("Dispatch: %v", err)
 	}
 	_, err = e.Execute(context.Background(), intent, lease)
-	if err == nil || !strings.Contains(err.Error(), "forbidden IP class") {
+	if err == nil || !strings.Contains(err.Error(), "not an authorized destination") {
 		t.Fatalf("DNS resolving to a private address must be refused, got %v", err)
 	}
 }

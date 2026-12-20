@@ -11,11 +11,24 @@ import (
 	edgev1 "ares/proto/ares/edge/v1"
 )
 
+func testScope(targets ...string) *edgev1.SignedScope {
+	return &edgev1.SignedScope{
+		ScopeId:           "scope-edge-unit",
+		AuthorizedTargets: targets,
+		AllowedPorts:      []uint32{80, 443},
+		MaxRequestsPerSec: 25,
+		ExpiresAtUnix:     2000000000,
+		IssuerKeyId:       "human-key-1",
+		PolicyVersion:     "1",
+	}
+}
+
 func httpIntent(url, method string) *edgev1.Intent {
 	return &edgev1.Intent{
 		IntentId:   "intent-http-unit",
 		Capability: edgev1.Capability_CAP_RECON_HTTP,
 		Request:    &edgev1.Intent_Http{Http: &edgev1.HTTPRequest{Url: url, Method: method}},
+		Scope:      testScope("example.com"),
 	}
 }
 
@@ -76,8 +89,8 @@ func TestHTTPExecutorRejectsBadInput(t *testing.T) {
 		want   string
 	}{
 		{"POST rejected", httpIntent("https://example.com", "POST"), "unsupported HTTP method"},
-		{"file scheme rejected", httpIntent("file:///etc/passwd", "GET"), "not allowed"},
-		{"no host", httpIntent("https://", "GET"), "host must not be empty"},
+		{"file scheme rejected", httpIntent("file:///etc/passwd", "GET"), "not in {http, https}"},
+		{"no host", httpIntent("https://", "GET"), "has no host"},
 		{"missing request", &edgev1.Intent{IntentId: "i", Capability: edgev1.Capability_CAP_RECON_HTTP}, "no request"},
 	}
 	for _, tc := range cases {

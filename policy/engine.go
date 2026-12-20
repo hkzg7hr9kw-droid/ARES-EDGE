@@ -2,7 +2,6 @@ package policy
 
 import (
 	"fmt"
-	"net/url"
 	"strings"
 
 	edgev1 "ares/proto/ares/edge/v1"
@@ -121,15 +120,15 @@ func validateTypedRequestAndScope(intent *edgev1.Intent, sc *edgev1.SignedScope)
 
 	case edgev1.Capability_CAP_RECON_HTTP:
 		req := intent.GetHttp()
-		if req == nil || strings.TrimSpace(req.GetMethod()) == "" {
+		if req == nil {
 			return "invalid HTTPRequest payload", false
 		}
-		parsed, err := url.Parse(req.GetUrl())
-		if err != nil || parsed.Hostname() == "" {
-			return fmt.Sprintf("invalid HTTP target URL %q", req.GetUrl()), false
+		method := strings.ToUpper(strings.TrimSpace(req.GetMethod()))
+		if method != "" && method != "GET" && method != "HEAD" {
+			return fmt.Sprintf("HTTP method %q not in {GET, HEAD}", req.GetMethod()), false
 		}
-		if !targetAuthorized(parsed.Hostname(), sc) {
-			return fmt.Sprintf("HTTP host %q out of scope or excluded", parsed.Hostname()), false
+		if err := ValidateHTTPDestination(req.GetUrl(), sc); err != nil {
+			return err.Error(), false
 		}
 		return "", true
 

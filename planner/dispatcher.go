@@ -238,7 +238,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, intent *edgev1.Intent, prior 
 		}
 		return deny, fmt.Errorf("planner: %w", err)
 	}
-	if err := d.broker.AuthorizeExecution(lease); err != nil {
+	if err := d.broker.AuthorizeExecution(lease, intent); err != nil {
 		lease.Release()
 		if rerr := d.recordDispatchOutcome(ctx, intent, "authorize_failed", nil, ttl); rerr != nil {
 			return nil, fmt.Errorf("planner: %w", rerr)

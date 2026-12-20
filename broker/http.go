@@ -9,7 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -48,40 +48,8 @@ type scopeContextKey struct{}
 // multicast/unspecified/metadata rejection) are enforced by
 // validateResolvedIPs and the dial control hook at connection time.
 func ValidateHTTPTarget(rawURL string, sc *edgev1.SignedScope) error {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return fmt.Errorf("%w: unparseable URL %q: %v", ErrEgressDenied, rawURL, err)
-	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return fmt.Errorf("%w: scheme %q not in {http, https}", ErrEgressDenied, parsed.Scheme)
-	}
-	if parsed.User != nil {
-		return fmt.Errorf("%w: userinfo is not permitted in the target URL", ErrEgressDenied)
-	}
-	host := parsed.Hostname()
-	if host == "" {
-		return fmt.Errorf("%w: URL %q has no host", ErrEgressDenied, rawURL)
-	}
-	if strings.Contains(host, "%") {
-		return fmt.Errorf("%w: IPv6 zone identifiers are not permitted in the target host", ErrEgressDenied)
-	}
-	port := parsed.Port()
-	if port == "" {
-		if parsed.Scheme == "https" {
-			port = "443"
-		} else {
-			port = "80"
-		}
-	}
-	portNum, convErr := strconv.ParseUint(port, 10, 32)
-	if convErr != nil || portNum == 0 {
-		return fmt.Errorf("%w: invalid port %q", ErrEgressDenied, port)
-	}
-	if !policy.PortAllowed(uint32(portNum), sc.GetAllowedPorts()) {
-		return fmt.Errorf("%w: port %d not in signed scope allowed_ports", ErrEgressDenied, portNum)
-	}
-	if !policy.TargetAuthorized(host, sc) {
-		return fmt.Errorf("%w: HTTP host %q out of scope or excluded", ErrEgressDenied, host)
+	if err := policy.ValidateHTTPDestination(rawURL, sc); err != nil {
+		return fmt.Errorf("%w: %v", ErrEgressDenied, err)
 	}
 	return nil
 }
@@ -91,26 +59,15 @@ func ValidateHTTPTarget(rawURL string, sc *edgev1.SignedScope) error {
 // link-local, link-local (including the 169.254.169.254 metadata address),
 // multicast, or the unspecified address.
 func forbiddenIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	return ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() ||
-		ip.IsUnspecified()
+	return policy.ForbiddenDestinationIP(ip)
 }
 
-// validateResolvedIPs denies unless every resolved address is safe.
-func validateResolvedIPs(ips []net.IP) error {
-	if len(ips) == 0 {
-		return fmt.Errorf("%w: DNS resolution returned no addresses (fail closed)", ErrEgressDenied)
-	}
-	for _, ip := range ips {
-		if forbiddenIP(ip) {
-			return fmt.Errorf("%w: resolved address %s is in a forbidden IP class", ErrEgressDenied, ip)
-		}
+// validateResolvedIPs denies unless every resolved address is an
+// authorized destination for the scope (explicit private lab IPs allowed;
+// hostname-resolved private addresses are not).
+func validateResolvedIPs(ips []net.IP, sc *edgev1.SignedScope) error {
+	if err := policy.ValidateResolvedDestination(ips, sc); err != nil {
+		return fmt.Errorf("%w: %v", ErrEgressDenied, err)
 	}
 	return nil
 }
@@ -127,6 +84,8 @@ type HTTPExecutor struct {
 	resolve func(ctx context.Context, host string) ([]net.IP, error)
 	dial    func(ctx context.Context, network, addr string) (net.Conn, error)
 	client  *http.Client
+	// injectedClient, when true, honors e.client exactly (tests only).
+	injectedClient bool
 }
 
 // NewHTTPExecutor builds an executor on top of b with per-request timeout.
@@ -177,6 +136,55 @@ func (e *HTTPExecutor) controlConn(network, address string) error {
 	return nil
 }
 
+// controlConnForScope is controlConn with the scope-driven exception for
+// explicitly signed private lab targets.
+func (e *HTTPExecutor) controlConnForScope(sc *edgev1.SignedScope) func(network, address string, _ syscall.RawConn) error {
+	return func(network, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return fmt.Errorf("%w: undialable address %q: %v", ErrEgressDenied, address, err)
+		}
+		if !policy.DestinationIPAllowed(net.ParseIP(host), sc) {
+			return fmt.Errorf("%w: refusing to dial %q: not an authorized destination for this scope", ErrEgressDenied, address)
+		}
+		return nil
+	}
+}
+
+// dialPinned resolves host, validates every answer against the scope, and
+// dials a validated IP directly so DNS cannot rebind between validation
+// and connection. Redirect hops go through the same path.
+func (e *HTTPExecutor) dialPinned(sc *edgev1.SignedScope) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("%w: undialable address %q: %v", ErrEgressDenied, addr, err)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if !policy.DestinationIPAllowed(ip, sc) {
+				return nil, fmt.Errorf("%w: refusing to dial %q: not an authorized destination for this scope", ErrEgressDenied, addr)
+			}
+			return e.dial(ctx, network, addr)
+		}
+		ips, err := e.resolve(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("%w: DNS resolution failed for %q: %v", ErrEgressDenied, host, err)
+		}
+		if err := validateResolvedIPs(ips, sc); err != nil {
+			return nil, err
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, err := e.dial(ctx, network, net.JoinHostPort(ip.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+}
+
 // redirectPolicy re-validates every redirect hop (Fix F): the new target
 // must again satisfy scheme/port/host scope checks, the hop count is capped,
 // and credential-bearing headers are stripped when the hop changes host. The
@@ -206,7 +214,14 @@ func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent, lease
 	if intent == nil || intent.GetCapability() != edgev1.Capability_CAP_RECON_HTTP || req == nil {
 		return nil, fmt.Errorf("%w: intent is not a CAP_RECON_HTTP request", ErrEgressDenied)
 	}
-	if err := e.Broker.AuthorizeExecution(lease); err != nil {
+	method := strings.ToUpper(strings.TrimSpace(req.GetMethod()))
+	if method == "" {
+		method = "GET"
+	}
+	if method != "GET" && method != "HEAD" {
+		return nil, fmt.Errorf("%w: HTTP method %q not in {GET, HEAD}", ErrEgressDenied, req.GetMethod())
+	}
+	if err := e.Broker.AuthorizeExecution(lease, intent); err != nil {
 		return nil, fmt.Errorf("%s: %v", reasonDenyLeaseInvalid, err)
 	}
 	if !lease.Consume() {
@@ -220,11 +235,11 @@ func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent, lease
 	if err != nil {
 		return nil, fmt.Errorf("%w: DNS resolution failed for %q: %v", ErrEgressDenied, mustHost(req.GetUrl()), err)
 	}
-	if err := validateResolvedIPs(ips); err != nil {
+	if err := validateResolvedIPs(ips, sc); err != nil {
 		return nil, err
 	}
 
-	outReq, err := http.NewRequestWithContext(ctx, req.GetMethod(), req.GetUrl(), bytes.NewReader(req.GetBody()))
+	outReq, err := http.NewRequestWithContext(ctx, method, req.GetUrl(), bytes.NewReader(req.GetBody()))
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid HTTP request: %v", ErrEgressDenied, err)
 	}
@@ -232,10 +247,38 @@ func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent, lease
 	// initial request's context across every redirect hop, so the redirect
 	// policy re-validates each hop against the same scope.
 	outReq = outReq.WithContext(context.WithValue(outReq.Context(), scopeContextKey{}, sc))
-	for k, v := range req.GetHeaders() {
-		outReq.Header.Set(k, v)
+	headerKeys := make([]string, 0, len(req.GetHeaders()))
+	for k := range req.GetHeaders() {
+		headerKeys = append(headerKeys, k)
 	}
-	resp, err := e.client.Do(outReq)
+	sort.Strings(headerKeys)
+	for i, k := range headerKeys {
+		if i >= 16 {
+			break
+		}
+		switch http.CanonicalHeaderKey(k) {
+		case "Host", "Content-Length", "Transfer-Encoding", "Connection":
+			return nil, fmt.Errorf("%w: header %q is not permitted", ErrEgressDenied, k)
+		}
+		outReq.Header.Set(k, req.GetHeaders()[k])
+	}
+	// Per-execution client: dialing is pinned to scope-validated IPs (no
+	// rebinding gap, redirect hops included), while tests may still inject
+	// resolve/dial. A fully injected client is honored as-is.
+	client := e.client
+	if client == nil || !e.injectedClient {
+		timeout := e.Timeout
+		client = &http.Client{
+			Timeout: timeout,
+			Transport: &http.Transport{
+				DialContext:         e.dialPinned(sc),
+				DisableKeepAlives:   true,
+				MaxIdleConnsPerHost: -1,
+			},
+			CheckRedirect: e.redirectPolicy,
+		}
+	}
+	resp, err := client.Do(outReq)
 	if err != nil {
 		return nil, fmt.Errorf("%w: outbound request failed: %v", ErrEgressDenied, err)
 	}

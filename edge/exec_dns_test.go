@@ -15,6 +15,7 @@ func dnsIntent(hostname, recordType string) *edgev1.Intent {
 		IntentId:   "intent-dns-unit",
 		Capability: edgev1.Capability_CAP_RECON_DNS,
 		Request:    &edgev1.Intent_Dns{Dns: &edgev1.DNSRequest{Hostname: hostname, RecordType: recordType}},
+		Scope:      testScope("example.com"),
 	}
 }
 

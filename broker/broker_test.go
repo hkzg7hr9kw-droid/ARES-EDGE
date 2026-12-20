@@ -209,13 +209,14 @@ func TestDispatchEnforcesMaxRequestsPerSec(t *testing.T) {
 
 func TestAuthorizeExecutionRejectsStaleGeneration(t *testing.T) {
 	b, _, sc := newTestBroker(t, 25)
-	lease, _, err := b.Dispatch(context.Background(), httpIntent(sc), allowDecision(), time.Minute)
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
 	if err != nil {
 		t.Fatalf("Dispatch: %v", err)
 	}
 	defer lease.Release()
 	b.SetPolicyGeneration(b.PolicyGeneration() + 1)
-	err = b.AuthorizeExecution(lease)
+	err = b.AuthorizeExecution(lease, intent)
 	if err == nil || !strings.Contains(err.Error(), "policy generation") {
 		t.Fatalf("lease bound to stale policy generation must not authorize execution: %v", err)
 	}
@@ -223,25 +224,26 @@ func TestAuthorizeExecutionRejectsStaleGeneration(t *testing.T) {
 
 func TestAuthorizeExecutionRechecksRevocationAndHealth(t *testing.T) {
 	b, state, sc := newTestBroker(t, 25)
-	lease, _, err := b.Dispatch(context.Background(), httpIntent(sc), allowDecision(), time.Minute)
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
 	if err != nil {
 		t.Fatalf("Dispatch: %v", err)
 	}
 	defer lease.Release()
 
 	state.revoked["scope-broker-1"] = true
-	if err := b.AuthorizeExecution(lease); err == nil || !strings.Contains(err.Error(), "revoked") {
+	if err := b.AuthorizeExecution(lease, intent); err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("revocation between dispatch and execution must fail closed: %v", err)
 	}
 	state.revoked["scope-broker-1"] = false
 
 	state.healthy = false
-	if err := b.AuthorizeExecution(lease); err == nil || !strings.Contains(err.Error(), "healthy") {
+	if err := b.AuthorizeExecution(lease, intent); err == nil || !strings.Contains(err.Error(), "healthy") {
 		t.Fatalf("unhealthy system at execution time must fail closed: %v", err)
 	}
 	state.healthy = true
 
-	if err := b.AuthorizeExecution(lease); err != nil {
+	if err := b.AuthorizeExecution(lease, intent); err != nil {
 		t.Fatalf("AuthorizeExecution on a live lease: %v", err)
 	}
 }
@@ -250,7 +252,8 @@ func TestLeaseWatchdogKillsOnTTLExpiry(t *testing.T) {
 	b, _, sc := newTestBroker(t, 25)
 	killed := make(chan *Lease, 1)
 	b.OnLeaseExpired = func(l *Lease) { killed <- l }
-	lease, _, err := b.Dispatch(context.Background(), httpIntent(sc), allowDecision(), 40*time.Millisecond)
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), 40*time.Millisecond)
 	if err != nil {
 		t.Fatalf("Dispatch: %v", err)
 	}
@@ -265,7 +268,7 @@ func TestLeaseWatchdogKillsOnTTLExpiry(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("watchdog did not fire on TTL expiry")
 	}
-	if err := b.AuthorizeExecution(lease); err == nil || !strings.Contains(err.Error(), "watchdog") {
+	if err := b.AuthorizeExecution(lease, intent); err == nil || !strings.Contains(err.Error(), "watchdog") {
 		t.Fatalf("killed lease must not authorize execution: %v", err)
 	}
 	if lease.Consume() {
@@ -278,14 +281,15 @@ func TestLeaseWatchdogKillsOnContextCancellation(t *testing.T) {
 	var killed atomic.Int32
 	b.OnLeaseExpired = func(l *Lease) { killed.Add(1) }
 	ctx, cancel := context.WithCancel(context.Background())
-	lease, _, err := b.Dispatch(ctx, httpIntent(sc), allowDecision(), time.Minute)
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(ctx, intent, allowDecision(), time.Minute)
 	if err != nil {
 		t.Fatalf("Dispatch: %v", err)
 	}
 	cancel()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if err := b.AuthorizeExecution(lease); err != nil && strings.Contains(err.Error(), "watchdog") {
+		if err := b.AuthorizeExecution(lease, intent); err != nil && strings.Contains(err.Error(), "watchdog") {
 			if killed.Load() != 1 {
 				t.Fatalf("OnLeaseExpired fired %d times, want 1", killed.Load())
 			}
@@ -301,7 +305,8 @@ func TestLeaseReleaseStopsWatchdogWithoutKill(t *testing.T) {
 	b, _, sc := newTestBroker(t, 25)
 	var kills atomic.Int32
 	b.OnLeaseExpired = func(l *Lease) { kills.Add(1) }
-	lease, _, err := b.Dispatch(context.Background(), httpIntent(sc), allowDecision(), time.Minute)
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
 	if err != nil {
 		t.Fatalf("Dispatch: %v", err)
 	}
@@ -310,7 +315,7 @@ func TestLeaseReleaseStopsWatchdogWithoutKill(t *testing.T) {
 	if kills.Load() != 0 {
 		t.Fatalf("released lease must not be killed, got %d kills", kills.Load())
 	}
-	if err := b.AuthorizeExecution(lease); err != nil {
+	if err := b.AuthorizeExecution(lease, intent); err != nil {
 		t.Fatalf("released-but-unconsumed lease stays valid for its authorized execution: %v", err)
 	}
 }

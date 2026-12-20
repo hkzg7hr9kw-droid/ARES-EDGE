@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"ares/policy"
 	edgev1 "ares/proto/ares/edge/v1"
 )
 
@@ -16,6 +17,12 @@ type LookupFunc func(ctx context.Context, hostname, recordType string) ([]string
 
 // DNSExecutor executes CAP_RECON_DNS. Bounded: at most MaxAnswers answers
 // in the summary, per-request Timeout, and strict hostname/type validation.
+//
+// Destination policy decision (issue #16): DNS answers — including private
+// addresses — are reported as data. This executor never connects to an
+// answer, so reporting a private answer creates no SSRF path; suppressing
+// it would only hide rebinding evidence from the operator. Connection
+// executors (HTTP/portscan) enforce destination rules on resolved IPs.
 type DNSExecutor struct {
 	// Lookup overrides resolution (tests); nil uses the system resolver.
 	Lookup LookupFunc
@@ -36,6 +43,13 @@ func (e *DNSExecutor) Execute(ctx context.Context, intent *edgev1.Intent) (strin
 	hostname := strings.TrimSpace(req.GetHostname())
 	if err := validateHostname(hostname); err != nil {
 		return "", err
+	}
+	sc := intent.GetScope()
+	if sc == nil {
+		return "", fmt.Errorf("edge: intent carries no signed scope; destination cannot be authorized")
+	}
+	if !policy.TargetAuthorized(hostname, sc) {
+		return "", fmt.Errorf("edge: DNS target %q out of scope or excluded", hostname)
 	}
 	recordType := strings.ToUpper(strings.TrimSpace(req.GetRecordType()))
 	if recordType == "" {

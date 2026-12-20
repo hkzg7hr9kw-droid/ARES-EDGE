@@ -12,6 +12,8 @@ package broker
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"sync"
@@ -65,6 +67,15 @@ type Lease struct {
 	// Deadline is the monotonic instant at which the watchdog kills the
 	// lease: min(requested TTL, signed-scope UTC expiry).
 	Deadline time.Time
+
+	// Immutable authorization binding minted at Dispatch: canonical digest
+	// of the complete intent (contents, not just ID), digest of the signed
+	// scope including its signature, and the authorized target/method.
+	// Unexported so callers cannot rebind a lease after minting.
+	intentDigest [sha256.Size]byte
+	scopeDigest  [sha256.Size]byte
+	target       string
+	method       string
 
 	consumed   atomic.Bool
 	killed     atomic.Bool
@@ -158,6 +169,59 @@ func denyDispatch(intent *edgev1.Intent, prefix, detail string) (*Lease, *edgev1
 	return nil, dec, err
 }
 
+// intentDigestOf returns a domain-separated SHA-256 over the deterministic
+// protobuf encoding of the complete intent. Altering any field — target,
+// method, headers, body, scope, justification — changes the digest even if
+// intent_id is retained.
+func intentDigestOf(intent *edgev1.Intent) ([sha256.Size]byte, error) {
+	if intent == nil {
+		return [sha256.Size]byte{}, fmt.Errorf("%w: nil intent", ErrLeaseInvalid)
+	}
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(intent)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	h := sha256.New()
+	h.Write([]byte("ares-edge:lease-intent:v1:"))
+	h.Write(raw)
+	var out [sha256.Size]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+func scopeDigestOf(sc *edgev1.SignedScope) ([sha256.Size]byte, error) {
+	digest, err := policy.ScopeDigest(sc)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	h := sha256.New()
+	h.Write([]byte("ares-edge:lease-scope:v1:"))
+	h.Write(digest[:])
+	h.Write(sc.GetSignature())
+	var out [sha256.Size]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+// operationTargetMethod extracts the authorized target and (for HTTP) method
+// bound into the lease for audit and mismatch checks.
+func operationTargetMethod(intent *edgev1.Intent) (target, method string) {
+	switch intent.GetCapability() {
+	case edgev1.Capability_CAP_RECON_HTTP:
+		method = intent.GetHttp().GetMethod()
+		if method == "" {
+			method = "GET"
+		}
+		return intent.GetHttp().GetUrl(), method
+	case edgev1.Capability_CAP_RECON_DNS:
+		return intent.GetDns().GetHostname(), ""
+	case edgev1.Capability_CAP_RECON_PORTSCAN:
+		return intent.GetPortscan().GetTarget(), ""
+	default:
+		return "", ""
+	}
+}
+
 // Dispatch atomically admits one approved intent and mints a single-use
 // lease bound to the current policy generation and an intent TTL bounded by
 // the signed scope's UTC expiry. prior must be an active ALLOW from the
@@ -196,6 +260,13 @@ func (b *Broker) Dispatch(
 		return denyDispatch(intent, reasonDenyDispatchExpired, "signed scope expired in UTC time")
 	}
 
+	intentDigest, digestErr := intentDigestOf(intent)
+	scopeDigest, scopeDigestErr := scopeDigestOf(scope)
+	if digestErr != nil || scopeDigestErr != nil {
+		return denyDispatch(intent, reasonDenyLeaseInvalid, "could not bind lease to intent/scope digest")
+	}
+	target, method := operationTargetMethod(intent)
+
 	b.mu.Lock()
 	var lease *Lease
 	var dec *edgev1.PolicyDecision
@@ -214,12 +285,16 @@ func (b *Broker) Dispatch(
 			dec, err = dispatchDeny(intent, reasonDenyDispatchExpired, "intent TTL extends past scope UTC expiry")
 		} else {
 			lease = &Lease{
-				IntentID:   intent.GetIntentId(),
-				ScopeID:    scopeID,
-				Capability: intent.GetCapability(),
-				Generation: b.generation,
-				Deadline:   deadline,
-				released:   make(chan struct{}),
+				IntentID:     intent.GetIntentId(),
+				ScopeID:      scopeID,
+				Capability:   intent.GetCapability(),
+				Generation:   b.generation,
+				Deadline:     deadline,
+				intentDigest: intentDigest,
+				scopeDigest:  scopeDigest,
+				target:       target,
+				method:       method,
+				released:     make(chan struct{}),
 			}
 			go b.watchdog(lease, ctx)
 		}
@@ -279,12 +354,36 @@ func (b *Broker) killLease(lease *Lease, reason string) {
 
 // AuthorizeExecution is the pre-execution gate: it re-checks revocation,
 // health, lease kill/cancellation state, single use, and policy generation
-// under one lock immediately before any capability executes. It does not
-// consume the lease; the executor consumes it via Lease.Consume only after
-// every other validation passes.
-func (b *Broker) AuthorizeExecution(lease *Lease) error {
+// under one lock immediately before any capability executes, and verifies
+// the presented intent is exactly the operation the lease was minted for
+// (canonical intent digest, signed-scope digest, capability, target,
+// method, and scope expiry/current-scope equality). A lease minted for one
+// intent cannot authorize a different or altered intent, even one retaining
+// the original intent_id. It does not consume the lease; the executor
+// consumes it via Lease.Consume only after every other validation passes.
+func (b *Broker) AuthorizeExecution(lease *Lease, intent *edgev1.Intent) error {
 	if lease == nil {
 		return fmt.Errorf("%w: nil lease", ErrLeaseInvalid)
+	}
+	if intent == nil {
+		return fmt.Errorf("%w: nil intent presented for lease", ErrLeaseInvalid)
+	}
+	intentDigest, err := intentDigestOf(intent)
+	if err != nil {
+		return err
+	}
+	scopeDigest, err := scopeDigestOf(intent.GetScope())
+	if err != nil {
+		return fmt.Errorf("%w: lease is not bound to the presented intent (scope cannot be digested: %v)", ErrLeaseInvalid, err)
+	}
+	target, method := operationTargetMethod(intent)
+	if subtle.ConstantTimeCompare(intentDigest[:], lease.intentDigest[:]) != 1 ||
+		subtle.ConstantTimeCompare(scopeDigest[:], lease.scopeDigest[:]) != 1 ||
+		intent.GetIntentId() != lease.IntentID ||
+		intent.GetScope().GetScopeId() != lease.ScopeID ||
+		intent.GetCapability() != lease.Capability ||
+		target != lease.target || method != lease.method {
+		return fmt.Errorf("%w: lease is not bound to the presented intent (digest/target/capability/method/scope mismatch)", ErrLeaseInvalid)
 	}
 	if lease.killed.Load() {
 		return fmt.Errorf("%w: lease killed by watchdog: %s", ErrLeaseInvalid, lease.KillReason())
@@ -305,6 +404,16 @@ func (b *Broker) AuthorizeExecution(lease *Lease) error {
 	}
 	if b.provider.IsRevoked(lease.ScopeID) {
 		return fmt.Errorf("%w: scope %q revoked since dispatch", ErrLeaseInvalid, lease.ScopeID)
+	}
+	current, ok := b.provider.CurrentScope(lease.ScopeID)
+	if !ok || current == nil || !proto.Equal(current, intent.GetScope()) {
+		return fmt.Errorf("%w: scope %q rotated or amended since dispatch", ErrLeaseInvalid, lease.ScopeID)
+	}
+	if exp := intent.GetScope().GetExpiresAtUnix(); exp <= 0 || b.provider.NowUTCUnix() >= uint64(exp) {
+		return fmt.Errorf("%w: signed scope expired since dispatch", ErrLeaseInvalid)
+	}
+	if !lease.Deadline.After(time.Now()) {
+		return fmt.Errorf("%w: lease deadline passed", ErrLeaseInvalid)
 	}
 	return nil
 }
