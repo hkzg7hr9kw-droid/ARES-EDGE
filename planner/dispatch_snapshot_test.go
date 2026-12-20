@@ -2,13 +2,10 @@ package planner
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"strings"
 	"testing"
 	"time"
-
-	"google.golang.org/protobuf/proto"
 
 	"ares/broker"
 	"ares/pipe"
@@ -24,13 +21,14 @@ func (c *capturingRecorder) Ingest(_ context.Context, rec *edgev1.EvidenceRecord
 	return rec, nil
 }
 
+// intentDigest is the canonical broker digest — the same implementation
+// lease binding and evidence attribution use.
 func intentDigest(t *testing.T, intent *edgev1.Intent) string {
 	t.Helper()
-	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(intent)
+	sum, err := broker.IntentDigest(intent)
 	if err != nil {
-		t.Fatalf("marshal intent: %v", err)
+		t.Fatalf("IntentDigest: %v", err)
 	}
-	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
 
@@ -104,6 +102,12 @@ func TestDispatchSnapshotSurvivesCallerMutationAtEmitBoundary(t *testing.T) {
 		}
 		if !strings.Contains(string(content), wantIntentID) {
 			t.Fatalf("evidence missing authorized intent id: %s", content)
+		}
+		// Evidence digest must equal the authorized snapshot digest (and
+		// therefore the emitted frame digest asserted above), even after
+		// caller mutation.
+		if !strings.Contains(string(content), `"intent_digest":"`+wantDigest+`"`) {
+			t.Fatalf("evidence intent_digest != authorized snapshot digest %s: %s", wantDigest, content)
 		}
 	}
 }

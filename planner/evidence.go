@@ -2,11 +2,13 @@ package planner
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sync/atomic"
 	"time"
 
+	"ares/broker"
 	edgev1 "ares/proto/ares/edge/v1"
 )
 
@@ -23,8 +25,12 @@ type EvidenceRecorder interface {
 var recordIDSeq atomic.Uint64
 
 type dispatchOutcomePayload struct {
-	Event           string `json:"event"`
-	IntentID        string `json:"intent_id"`
+	Event    string `json:"event"`
+	IntentID string `json:"intent_id"`
+	// IntentDigest is the canonical broker.IntentDigest (hex) of the exact
+	// dispatch snapshot, present on every outcome path so the artifact
+	// independently proves which intent was authorized/emitted.
+	IntentDigest    string `json:"intent_digest"`
 	Capability      string `json:"capability"`
 	ScopeID         string `json:"scope_id"`
 	Outcome         string `json:"outcome"`
@@ -124,9 +130,14 @@ func (d *Dispatcher) recordDispatchOutcome(ctx context.Context, intent *edgev1.I
 	if recorder == nil || intent == nil {
 		return nil
 	}
+	digest, err := broker.IntentDigest(intent)
+	if err != nil {
+		return fmt.Errorf("planner: digest dispatch intent for evidence: %w", err)
+	}
 	payload := dispatchOutcomePayload{
 		Event:           "dispatch_outcome",
 		IntentID:        intent.GetIntentId(),
+		IntentDigest:    hex.EncodeToString(digest[:]),
 		Capability:      intent.GetCapability().String(),
 		ScopeID:         intent.GetScope().GetScopeId(),
 		Outcome:         outcome,

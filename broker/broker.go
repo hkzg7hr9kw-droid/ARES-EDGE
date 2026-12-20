@@ -232,11 +232,13 @@ func denyDispatch(intent *edgev1.Intent, prefix, detail string) (*Lease, *edgev1
 	return nil, dec, err
 }
 
-// intentDigestOf returns a domain-separated SHA-256 over the deterministic
+// IntentDigest returns a domain-separated SHA-256 over the deterministic
 // protobuf encoding of the complete intent. Altering any field — target,
 // method, headers, body, scope, justification — changes the digest even if
-// intent_id is retained.
-func intentDigestOf(intent *edgev1.Intent) ([sha256.Size]byte, error) {
+// intent_id is retained. This is the single canonical intent digest: lease
+// binding and planner evidence attribution both use it, so an evidence
+// record's intent_digest proves exactly which intent the lease authorized.
+func IntentDigest(intent *edgev1.Intent) ([sha256.Size]byte, error) {
 	if intent == nil {
 		return [sha256.Size]byte{}, fmt.Errorf("%w: nil intent", ErrLeaseInvalid)
 	}
@@ -328,7 +330,7 @@ func (b *Broker) Dispatch(
 		return denyDispatch(intent, reasonDenyDispatchExpired, "signed scope expired in UTC time")
 	}
 
-	intentDigest, digestErr := intentDigestOf(intent)
+	intentDigest, digestErr := IntentDigest(intent)
 	scopeDigest, scopeDigestErr := scopeDigestOf(scope)
 	if digestErr != nil || scopeDigestErr != nil {
 		return denyDispatch(intent, reasonDenyLeaseInvalid, "could not bind lease to intent/scope digest")
@@ -437,7 +439,7 @@ func (b *Broker) AuthorizeExecution(lease *Lease, intent *edgev1.Intent) error {
 	if intent == nil {
 		return fmt.Errorf("%w: nil intent presented for lease", ErrLeaseInvalid)
 	}
-	intentDigest, err := intentDigestOf(intent)
+	intentDigest, err := IntentDigest(intent)
 	if err != nil {
 		return err
 	}
