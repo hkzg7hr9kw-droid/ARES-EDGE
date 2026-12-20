@@ -587,6 +587,12 @@ func loadEd25519PublicKey(path string) (ed25519.PublicKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read: %w", err)
 	}
+	// Exact-length binary key before any text treatment: TrimSpace would
+	// strip valid whitespace-valued bytes from the edges of a raw public
+	// key and corrupt its length.
+	if len(data) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(append([]byte(nil), data...)), nil
+	}
 	block, _ := pem.Decode(data)
 	if block != nil {
 		if block.Type != "PUBLIC KEY" {

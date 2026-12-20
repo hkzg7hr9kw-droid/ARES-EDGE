@@ -436,3 +436,26 @@ func (f *fakeAnchorWorm) HeadObject(ctx context.Context, bucket, key, versionID 
 	}
 	return obj, nil
 }
+
+// Raw public key files with whitespace-valued edge bytes must load
+// byte-for-byte (exact length checked before TrimSpace), matching the
+// ares-cli private/HITL key loaders.
+func TestLoadEd25519PublicKeyWhitespaceEdgeBytes(t *testing.T) {
+	pub := make([]byte, ed25519.PublicKeySize)
+	for i := range pub {
+		pub[i] = 0x42
+	}
+	pub[0] = ' '
+	pub[len(pub)-1] = '\n'
+	path := filepath.Join(t.TempDir(), "pub.bin")
+	if err := os.WriteFile(path, pub, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadEd25519PublicKey(path)
+	if err != nil {
+		t.Fatalf("loadEd25519PublicKey(whitespace edges): %v", err)
+	}
+	if string(got) != string(pub) {
+		t.Fatal("public key not loaded byte-for-byte")
+	}
+}

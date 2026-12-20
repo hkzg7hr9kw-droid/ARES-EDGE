@@ -322,6 +322,80 @@ func TestRawSeedKeyFileAccepted(t *testing.T) {
 	}
 }
 
+// Binary key files whose first/last bytes happen to be whitespace-valued
+// (space, tab, newline, CR, VT, FF) must load byte-for-byte: exact binary
+// lengths are checked before any TrimSpace/text treatment. Deterministic
+// counterpart to the random-seed TestRawSeedKeyFileAccepted above, which
+// failed in CI when a random seed had a whitespace-valued edge byte.
+func TestLoadPrivateKeyWhitespaceEdgeBytes(t *testing.T) {
+	write := func(t *testing.T, data []byte) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "key.bin")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"seed space first", append([]byte{' '}, bytes.Repeat([]byte{0x42}, 31)...)},
+		{"seed newline last", append(bytes.Repeat([]byte{0x42}, 31), '\n')},
+		{"seed tab first CR last", append(append([]byte{'\t'}, bytes.Repeat([]byte{0x42}, 30)...), '\r')},
+		{"seed VT first FF last", append(append([]byte{'\v'}, bytes.Repeat([]byte{0x42}, 30)...), '\f')},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := ed25519.NewKeyFromSeed(tc.data)
+			got, err := loadPrivateKey(write(t, tc.data))
+			if err != nil {
+				t.Fatalf("loadPrivateKey(%d-byte seed): %v", len(tc.data), err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("loaded key differs from seed-derived key")
+			}
+		})
+	}
+	// 64-byte raw private key with whitespace-valued edge bytes.
+	seed := append([]byte{' '}, bytes.Repeat([]byte{0x24}, 31)...)
+	priv := ed25519.NewKeyFromSeed(seed)
+	rawPriv := append([]byte(nil), priv...)
+	rawPriv[0] = '\n'
+	rawPriv[len(rawPriv)-1] = ' '
+	got, err := loadPrivateKey(write(t, rawPriv))
+	if err != nil {
+		t.Fatalf("loadPrivateKey(64-byte raw): %v", err)
+	}
+	if !bytes.Equal(got, rawPriv) {
+		t.Fatal("64-byte raw private key not loaded byte-for-byte")
+	}
+	// Surrounding-whitespace text form still accepted via trimmed fallback
+	// (seed without whitespace-valued edge bytes, which would be ambiguous).
+	plainSeed := bytes.Repeat([]byte{0x24}, ed25519.SeedSize)
+	got, err = loadPrivateKey(write(t, append(append([]byte{'\n'}, plainSeed...), '\n')))
+	if err != nil {
+		t.Fatalf("loadPrivateKey(seed with surrounding newlines): %v", err)
+	}
+	if !bytes.Equal(got, ed25519.NewKeyFromSeed(plainSeed)) {
+		t.Fatal("trimmed-fallback seed loaded wrong key")
+	}
+	// Invalid lengths still rejected.
+	for _, n := range []int{0, 31, 33, 63, 65} {
+		if _, err := loadPrivateKey(write(t, bytes.Repeat([]byte{0x42}, n))); err == nil {
+			t.Fatalf("%d-byte key file accepted, want error", n)
+		}
+	}
+	// HITL raw public key shares the defect and the fix.
+	pub := append(append([]byte{' '}, bytes.Repeat([]byte{0x42}, 30)...), '\n')
+	gotPub, err := loadHITLPublicKey(write(t, pub))
+	if err != nil {
+		t.Fatalf("loadHITLPublicKey(whitespace edges): %v", err)
+	}
+	if !bytes.Equal(gotPub, pub) {
+		t.Fatal("HITL public key not loaded byte-for-byte")
+	}
+}
+
 func TestValidProfileAllows(t *testing.T) {
 	profile := writeProfile(t, `{
 		"authorized_targets": ["example.com"],

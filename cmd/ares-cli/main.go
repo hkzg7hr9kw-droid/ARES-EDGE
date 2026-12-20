@@ -626,6 +626,11 @@ func loadHITLPublicKey(path string) (ed25519.PublicKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read HITL public key: %w", err)
 	}
+	// Exact-length binary key before any text treatment, as in
+	// loadPrivateKey: whitespace-valued edge bytes are valid key bytes.
+	if len(data) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(append([]byte(nil), data...)), nil
+	}
 	if block, _ := pem.Decode(data); block != nil {
 		if block.Type != "PUBLIC KEY" {
 			return nil, fmt.Errorf("unsupported PEM block type %q (want PKIX \"PUBLIC KEY\")", block.Type)
@@ -797,6 +802,17 @@ func loadPrivateKey(path string) (ed25519.PrivateKey, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read key file: %w", err)
+	}
+	// Exact-length binary keys are checked before any text treatment:
+	// TrimSpace would strip valid whitespace-valued bytes from the edges
+	// of a random seed/private key and corrupt its length. A PKCS#8 PEM
+	// encoding is always longer than a raw private key, so this cannot
+	// shadow the PEM path.
+	switch len(data) {
+	case ed25519.PrivateKeySize:
+		return ed25519.PrivateKey(append([]byte(nil), data...)), nil
+	case ed25519.SeedSize:
+		return ed25519.NewKeyFromSeed(data), nil
 	}
 	if block, _ := pem.Decode(data); block != nil {
 		if block.Type != "PRIVATE KEY" {
