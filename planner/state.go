@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"ares/policy"
 	edgev1 "ares/proto/ares/edge/v1"
 )
@@ -37,7 +39,7 @@ func NewDispatchState(scope *edgev1.SignedScope, allowed, hitl map[edgev1.Capabi
 		now = time.Now
 	}
 	return &DispatchState{
-		scope:   scope,
+		scope:   cloneScope(scope), // defensive copy: caller aliasing must not mutate registered scope (F6)
 		healthy: true,
 		allowed: allowed,
 		hitl:    hitl,
@@ -53,7 +55,7 @@ func (s *DispatchState) CurrentScope(scopeID string) (*edgev1.SignedScope, bool)
 	if s.scope == nil || s.scope.GetScopeId() != scopeID {
 		return nil, false
 	}
-	return s.scope, true
+	return cloneScope(s.scope), true // callers cannot mutate registered scope
 }
 
 // IsRevoked reports whether the scope was revoked or an EmergencyKill was
@@ -102,7 +104,14 @@ func (s *DispatchState) Revoke() {
 func (s *DispatchState) Rotate(scope *edgev1.SignedScope) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.scope = scope
+	s.scope = cloneScope(scope)
+}
+
+func cloneScope(sc *edgev1.SignedScope) *edgev1.SignedScope {
+	if sc == nil {
+		return nil
+	}
+	return proto.Clone(sc).(*edgev1.SignedScope)
 }
 
 // Kill handles a control-plane EmergencyKill: the system is unhealthy and

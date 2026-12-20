@@ -2,8 +2,6 @@ package broker
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"fmt"
 	"io"
 	"net"
@@ -21,10 +19,7 @@ import (
 
 func pinningScope(t *testing.T, port int, targets ...string) *edgev1.SignedScope {
 	t.Helper()
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := testPriv
 	sc := &edgev1.SignedScope{
 		ScopeId:           "scope-pin-1",
 		AuthorizedTargets: targets,
@@ -49,7 +44,7 @@ func pinningRun(t *testing.T, sc *edgev1.SignedScope, rawURL string, resolve fun
 		healthy: true,
 	}
 	b := New(state)
-	e := NewHTTPExecutor(b, 2*time.Second)
+	e := NewHTTPExecutor(b, 2*time.Second, testVerifier())
 	if resolve != nil {
 		e.resolve = resolve
 	}

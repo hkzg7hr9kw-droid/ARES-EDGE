@@ -3,8 +3,6 @@ package broker
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"fmt"
 	"io"
 	"net"
@@ -61,7 +59,7 @@ func TestRedirectPolicyRevalidatesEveryHop(t *testing.T) {
 		AuthorizedTargets: []string{"api.example.test"},
 		AllowedPorts:      []uint32{80, 443},
 	}
-	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second)
+	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second, testVerifier())
 	first, _ := http.NewRequest("GET", "http://api.example.test/a", nil)
 	first = first.WithContext(context.WithValue(context.Background(), scopeContextKey{}, sc))
 
@@ -109,7 +107,7 @@ func startMockEgressWithScope(t *testing.T, sc *edgev1.SignedScope, handler http
 		healthy: true,
 	}
 	b := New(state)
-	e := NewHTTPExecutor(b, 2*time.Second)
+	e := NewHTTPExecutor(b, 2*time.Second, testVerifier())
 	e.resolve = func(ctx context.Context, host string) ([]net.IP, error) {
 		if host == "api.example.test" {
 			return []net.IP{net.ParseIP("93.184.216.34")}, nil
@@ -247,7 +245,7 @@ func TestRedirectPolicyStripsSensitiveHeadersOnHostChange(t *testing.T) {
 		AuthorizedTargets: []string{"api.example.test", "mirror.example.test"},
 		AllowedPorts:      []uint32{80, 443},
 	}
-	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second)
+	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second, testVerifier())
 	first, _ := http.NewRequest("GET", "http://api.example.test/a", nil)
 	first = first.WithContext(context.WithValue(context.Background(), scopeContextKey{}, sc))
 	first.Header.Set("Authorization", "Bearer secret")
@@ -305,7 +303,7 @@ func TestRedirectPolicyRejectsDowngrade(t *testing.T) {
 		AuthorizedTargets: []string{"api.example.test"},
 		AllowedPorts:      []uint32{80, 443},
 	}
-	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second)
+	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second, testVerifier())
 	first, _ := http.NewRequest("GET", "https://api.example.test/a", nil)
 	first = first.WithContext(context.WithValue(context.Background(), scopeContextKey{}, sc))
 	first.Header.Set("Authorization", "Bearer secret")
@@ -343,10 +341,7 @@ func TestExecuteExplicitPrivateTargetRealTransport(t *testing.T) {
 	if _, err := fmt.Sscan(portStr, &port); err != nil {
 		t.Fatal(err)
 	}
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := testPriv
 	mkScope := func(targets ...string) *edgev1.SignedScope {
 		sc := &edgev1.SignedScope{
 			ScopeId:           "scope-lab-1",
@@ -370,7 +365,7 @@ func TestExecuteExplicitPrivateTargetRealTransport(t *testing.T) {
 			healthy: true,
 		}
 		b := New(state)
-		e := NewHTTPExecutor(b, 2*time.Second)
+		e := NewHTTPExecutor(b, 2*time.Second, testVerifier())
 		intent := &edgev1.Intent{
 			IntentId:   "int-lab-1",
 			Capability: edgev1.Capability_CAP_RECON_HTTP,
@@ -400,7 +395,7 @@ func TestExecuteExplicitPrivateTargetRealTransport(t *testing.T) {
 	sc := mkScope("lab.example.test")
 	state := &mockState{scopes: map[string]*edgev1.SignedScope{sc.GetScopeId(): sc}, revoked: map[string]bool{}, nowUTC: 1800000000, healthy: true}
 	b := New(state)
-	e := NewHTTPExecutor(b, 2*time.Second)
+	e := NewHTTPExecutor(b, 2*time.Second, testVerifier())
 	e.resolve = func(_ context.Context, _ string) ([]net.IP, error) {
 		return []net.IP{net.ParseIP("127.0.0.1")}, nil
 	}

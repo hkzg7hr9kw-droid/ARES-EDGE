@@ -3,7 +3,6 @@ package broker
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,12 +49,17 @@ func (m *mockState) HITLCapabilities() map[edgev1.Capability]bool {
 	return map[edgev1.Capability]bool{}
 }
 
+// Fixed test signing key so tests exercise the real F6 verifier.
+var testPriv = ed25519.NewKeyFromSeed([]byte("ares-broker-test-seed-32-bytes!!"))
+
+func testVerifier() ScopeVerifier {
+	pub := testPriv.Public().(ed25519.PublicKey)
+	return NewPolicyScopeVerifier(policy.NewStaticKeyRing(map[string]ed25519.PublicKey{"human-key-1": pub}))
+}
+
 func signedScopeWithTargets(t *testing.T, scopeID string, maxPerSec uint32, targets ...string) *edgev1.SignedScope {
 	t.Helper()
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey: %v", err)
-	}
+	priv := testPriv
 	sc := &edgev1.SignedScope{
 		ScopeId:           scopeID,
 		AuthorizedTargets: targets,
@@ -110,14 +114,14 @@ func TestDispatchIssuesSingleUseLease(t *testing.T) {
 	if err != nil || dec != nil {
 		t.Fatalf("Dispatch: lease=%v dec=%+v err=%v", lease, dec, err)
 	}
-	if lease.IntentID != "int-broker-1" || lease.ScopeID != "scope-broker-1" {
+	if lease.IntentID() != "int-broker-1" || lease.ScopeID() != "scope-broker-1" {
 		t.Fatalf("lease binding incorrect: %+v", lease)
 	}
-	if lease.Generation != b.PolicyGeneration() {
-		t.Fatalf("lease generation %d must match broker generation %d", lease.Generation, b.PolicyGeneration())
+	if lease.Generation() != b.PolicyGeneration() {
+		t.Fatalf("lease generation %d must match broker generation %d", lease.Generation(), b.PolicyGeneration())
 	}
-	if !lease.Deadline.After(time.Now()) {
-		t.Fatalf("lease deadline must be in the future: %v", lease.Deadline)
+	if !lease.Deadline().After(time.Now()) {
+		t.Fatalf("lease deadline must be in the future: %v", lease.Deadline())
 	}
 	if !lease.Consume() {
 		t.Fatal("first Consume must succeed")

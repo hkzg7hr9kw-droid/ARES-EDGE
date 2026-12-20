@@ -57,21 +57,22 @@ type rateWindow struct {
 	count uint64
 }
 
-// Lease is a single-use dispatch authorization bound to the policy
-// generation and intent TTL in force at admission time.
-type Lease struct {
-	IntentID   string
-	ScopeID    string
-	Capability edgev1.Capability
-	Generation uint64
-	// Deadline is the monotonic instant at which the watchdog kills the
-	// lease: min(requested TTL, signed-scope UTC expiry).
-	Deadline time.Time
+// leaseState is the shared internal state of a Lease. It is held by
+// pointer so copying a Lease value shares consumption/kill state: a copy
+// can never execute independently of the original (F7).
+type leaseState struct {
+	intentID   string
+	scopeID    string
+	capability edgev1.Capability
+	generation uint64
+	// deadline is the monotonic instant at which the watchdog kills the
+	// lease: min(requested TTL, signed-scope UTC expiry). Unexported so
+	// callers cannot extend a lease by rewriting the field.
+	deadline time.Time
 
 	// Immutable authorization binding minted at Dispatch: canonical digest
 	// of the complete intent (contents, not just ID), digest of the signed
 	// scope including its signature, and the authorized target/method.
-	// Unexported so callers cannot rebind a lease after minting.
 	intentDigest [sha256.Size]byte
 	scopeDigest  [sha256.Size]byte
 	target       string
@@ -84,27 +85,55 @@ type Lease struct {
 	releaseOne sync.Once
 }
 
+// Lease is a single-use dispatch authorization bound to the policy
+// generation and intent TTL in force at admission time. All state lives
+// behind a shared pointer: copies of a Lease share consumption state, and
+// no field is writable by callers (F7 API change: former exported fields
+// IntentID/ScopeID/Capability/Generation/Deadline are now getter methods).
+type Lease struct {
+	state *leaseState
+}
+
+// IntentID returns the intent this lease was minted for.
+func (l *Lease) IntentID() string { return l.state.intentID }
+
+// ScopeID returns the scope this lease was minted under.
+func (l *Lease) ScopeID() string { return l.state.scopeID }
+
+// Capability returns the capability this lease authorizes.
+func (l *Lease) Capability() edgev1.Capability { return l.state.capability }
+
+// Generation returns the policy generation at minting time.
+func (l *Lease) Generation() uint64 { return l.state.generation }
+
+// Deadline returns the lease expiry instant (read-only).
+func (l *Lease) Deadline() time.Time { return l.state.deadline }
+
 // KillReason returns why the watchdog killed the lease, if it did.
 func (l *Lease) KillReason() string {
-	if p := l.killReason.Load(); p != nil {
+	if p := l.state.killReason.Load(); p != nil {
 		return *p
 	}
 	return ""
 }
 
-// Consume marks the lease used. It succeeds exactly once and only if the
-// watchdog has not killed the lease; single-use, fail-closed.
+// Consume marks the lease used. It succeeds exactly once across the lease
+// and all copies of it, and only if the watchdog has not killed the lease;
+// single-use, fail-closed.
 func (l *Lease) Consume() bool {
-	if l.killed.Load() {
+	if l == nil || l.state == nil || l.state.killed.Load() {
 		return false
 	}
-	return l.consumed.CompareAndSwap(false, true)
+	return l.state.consumed.CompareAndSwap(false, true)
 }
 
 // Release ends watchdog enforcement after successful completion. It does not
 // resurrect a consumed or killed lease for execution.
 func (l *Lease) Release() {
-	l.releaseOne.Do(func() { close(l.released) })
+	if l == nil || l.state == nil {
+		return
+	}
+	l.state.releaseOne.Do(func() { close(l.state.released) })
 }
 
 // Broker admits approved intents for execution. All admission decisions run
@@ -236,6 +265,11 @@ func (b *Broker) Dispatch(
 	if ctx.Err() != nil {
 		return denyDispatch(intent, reasonDenyDispatchCancelled, "execution context cancelled prior to dispatch")
 	}
+	// F5: snapshot the intent before any authorization work so later
+	// caller mutation cannot change what is admitted or bound to the lease.
+	if intent != nil {
+		intent = proto.Clone(intent).(*edgev1.Intent)
+	}
 	if intent == nil || prior == nil || prior.GetStatus() != edgev1.DecisionStatus_DECISION_ALLOW {
 		return denyDispatch(intent, reasonDenyDispatchPriorDenial, "prior decision not an active ALLOW")
 	}
@@ -284,18 +318,18 @@ func (b *Broker) Dispatch(
 		if !deadline.After(time.Now()) {
 			dec, err = dispatchDeny(intent, reasonDenyDispatchExpired, "intent TTL extends past scope UTC expiry")
 		} else {
-			lease = &Lease{
-				IntentID:     intent.GetIntentId(),
-				ScopeID:      scopeID,
-				Capability:   intent.GetCapability(),
-				Generation:   b.generation,
-				Deadline:     deadline,
+			lease = &Lease{state: &leaseState{
+				intentID:     intent.GetIntentId(),
+				scopeID:      scopeID,
+				capability:   intent.GetCapability(),
+				generation:   b.generation,
+				deadline:     deadline,
 				intentDigest: intentDigest,
 				scopeDigest:  scopeDigest,
 				target:       target,
 				method:       method,
 				released:     make(chan struct{}),
-			}
+			}}
 			go b.watchdog(lease, ctx)
 		}
 	}
@@ -332,20 +366,20 @@ func (b *Broker) admitRate(scopeID string, maxPerSec uint32) bool {
 // dispatch context is cancelled, is killed and OnLeaseExpired fires. A
 // released lease stops enforcement without a kill.
 func (b *Broker) watchdog(lease *Lease, dispatchCtx context.Context) {
-	timer := time.NewTimer(time.Until(lease.Deadline))
+	timer := time.NewTimer(time.Until(lease.state.deadline))
 	defer timer.Stop()
 	select {
 	case <-timer.C:
 		b.killLease(lease, "intent ttl expired")
 	case <-dispatchCtx.Done():
 		b.killLease(lease, "dispatch context cancelled")
-	case <-lease.released:
+	case <-lease.state.released:
 	}
 }
 
 func (b *Broker) killLease(lease *Lease, reason string) {
-	if lease.killed.CompareAndSwap(false, true) {
-		lease.killReason.Store(&reason)
+	if lease.state.killed.CompareAndSwap(false, true) {
+		lease.state.killReason.Store(&reason)
 		if b.OnLeaseExpired != nil {
 			b.OnLeaseExpired(lease)
 		}
@@ -362,7 +396,7 @@ func (b *Broker) killLease(lease *Lease, reason string) {
 // the original intent_id. It does not consume the lease; the executor
 // consumes it via Lease.Consume only after every other validation passes.
 func (b *Broker) AuthorizeExecution(lease *Lease, intent *edgev1.Intent) error {
-	if lease == nil {
+	if lease == nil || lease.state == nil {
 		return fmt.Errorf("%w: nil lease", ErrLeaseInvalid)
 	}
 	if intent == nil {
@@ -377,24 +411,24 @@ func (b *Broker) AuthorizeExecution(lease *Lease, intent *edgev1.Intent) error {
 		return fmt.Errorf("%w: lease is not bound to the presented intent (scope cannot be digested: %v)", ErrLeaseInvalid, err)
 	}
 	target, method := operationTargetMethod(intent)
-	if subtle.ConstantTimeCompare(intentDigest[:], lease.intentDigest[:]) != 1 ||
-		subtle.ConstantTimeCompare(scopeDigest[:], lease.scopeDigest[:]) != 1 ||
-		intent.GetIntentId() != lease.IntentID ||
-		intent.GetScope().GetScopeId() != lease.ScopeID ||
-		intent.GetCapability() != lease.Capability ||
-		target != lease.target || method != lease.method {
+	if subtle.ConstantTimeCompare(intentDigest[:], lease.state.intentDigest[:]) != 1 ||
+		subtle.ConstantTimeCompare(scopeDigest[:], lease.state.scopeDigest[:]) != 1 ||
+		intent.GetIntentId() != lease.state.intentID ||
+		intent.GetScope().GetScopeId() != lease.state.scopeID ||
+		intent.GetCapability() != lease.state.capability ||
+		target != lease.state.target || method != lease.state.method {
 		return fmt.Errorf("%w: lease is not bound to the presented intent (digest/target/capability/method/scope mismatch)", ErrLeaseInvalid)
 	}
-	if lease.killed.Load() {
+	if lease.state.killed.Load() {
 		return fmt.Errorf("%w: lease killed by watchdog: %s", ErrLeaseInvalid, lease.KillReason())
 	}
-	if lease.consumed.Load() {
+	if lease.state.consumed.Load() {
 		return fmt.Errorf("%w: lease already consumed", ErrLeaseInvalid)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if lease.Generation != b.generation {
-		return fmt.Errorf("%w: lease bound to policy generation %d, current is %d", ErrLeaseInvalid, lease.Generation, b.generation)
+	if lease.state.generation != b.generation {
+		return fmt.Errorf("%w: lease bound to policy generation %d, current is %d", ErrLeaseInvalid, lease.state.generation, b.generation)
 	}
 	if b.provider == nil {
 		return fmt.Errorf("%w: dispatch state provider unconfigured", ErrLeaseInvalid)
@@ -402,17 +436,17 @@ func (b *Broker) AuthorizeExecution(lease *Lease, intent *edgev1.Intent) error {
 	if !b.provider.SystemHealthy() {
 		return fmt.Errorf("%w: system not in healthy dispatch state", ErrLeaseInvalid)
 	}
-	if b.provider.IsRevoked(lease.ScopeID) {
-		return fmt.Errorf("%w: scope %q revoked since dispatch", ErrLeaseInvalid, lease.ScopeID)
+	if b.provider.IsRevoked(lease.state.scopeID) {
+		return fmt.Errorf("%w: scope %q revoked since dispatch", ErrLeaseInvalid, lease.state.scopeID)
 	}
-	current, ok := b.provider.CurrentScope(lease.ScopeID)
+	current, ok := b.provider.CurrentScope(lease.state.scopeID)
 	if !ok || current == nil || !proto.Equal(current, intent.GetScope()) {
-		return fmt.Errorf("%w: scope %q rotated or amended since dispatch", ErrLeaseInvalid, lease.ScopeID)
+		return fmt.Errorf("%w: scope %q rotated or amended since dispatch", ErrLeaseInvalid, lease.state.scopeID)
 	}
 	if exp := intent.GetScope().GetExpiresAtUnix(); exp <= 0 || b.provider.NowUTCUnix() >= uint64(exp) {
 		return fmt.Errorf("%w: signed scope expired since dispatch", ErrLeaseInvalid)
 	}
-	if !lease.Deadline.After(time.Now()) {
+	if !lease.state.deadline.After(time.Now()) {
 		return fmt.Errorf("%w: lease deadline passed", ErrLeaseInvalid)
 	}
 	return nil

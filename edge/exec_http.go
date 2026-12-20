@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"ares/policy"
 	edgev1 "ares/proto/ares/edge/v1"
 )
@@ -120,6 +122,11 @@ func (e *HTTPExecutor) dialPinned(sc *edgev1.SignedScope) func(ctx context.Conte
 
 // Execute runs the HTTP recon request and returns a bounded summary.
 func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent) (string, error) {
+	// F5 (symmetry with broker): snapshot before validation/resolution so
+	// caller mutation cannot change the validated/executed operation.
+	if intent != nil {
+		intent = proto.Clone(intent).(*edgev1.Intent)
+	}
 	req := intent.GetHttp()
 	if req == nil {
 		return "", errNoRequest

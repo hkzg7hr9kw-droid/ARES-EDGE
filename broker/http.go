@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"ares/policy"
 	edgev1 "ares/proto/ares/edge/v1"
 )
@@ -63,17 +65,39 @@ func validateResolvedIPs(ips []net.IP, sc *edgev1.SignedScope) error {
 // targets included) and re-validates every redirect hop against the signed
 // scope. Test hooks are unexported; production transport construction is
 // internal and cannot be injected.
+// ScopeVerifier verifies a signed scope at execution admission (F6).
+// Implementations must fail closed on unknown keys or bad signatures.
+type ScopeVerifier func(sc *edgev1.SignedScope) error
+
+// NewPolicyScopeVerifier returns a ScopeVerifier performing real Ed25519
+// signature verification against ring (policy.VerifyScopeSignature). A nil
+// ring yields a verifier that always fails closed.
+func NewPolicyScopeVerifier(ring policy.KeyRing) ScopeVerifier {
+	return func(sc *edgev1.SignedScope) error {
+		if ring == nil {
+			return fmt.Errorf("%w: scope verifier keyring unconfigured", ErrLeaseInvalid)
+		}
+		return policy.VerifyScopeSignature(sc, ring)
+	}
+}
+
 type HTTPExecutor struct {
 	Broker  *Broker
 	Timeout time.Duration
 
+	verify  ScopeVerifier
 	resolve func(ctx context.Context, host string) ([]net.IP, error)
 	dial    func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // NewHTTPExecutor builds an executor on top of b with per-request timeout.
-func NewHTTPExecutor(b *Broker, timeout time.Duration) *HTTPExecutor {
-	e := &HTTPExecutor{Broker: b, Timeout: timeout}
+// A ScopeVerifier is REQUIRED (F6): Execute fails closed when verify is
+// nil, and no alternate constructor creates a production-capable executor
+// without scope verification. Broker HTTP execution is not wired into
+// production dispatch paths; wiring it remains blocked on integration
+// review (see PR #28 remediation report).
+func NewHTTPExecutor(b *Broker, timeout time.Duration, verify ScopeVerifier) *HTTPExecutor {
+	e := &HTTPExecutor{Broker: b, Timeout: timeout, verify: verify}
 	e.resolve = func(ctx context.Context, host string) ([]net.IP, error) {
 		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil {
@@ -151,6 +175,18 @@ func (e *HTTPExecutor) redirectPolicy(req *http.Request, via []*http.Request) er
 // single-use consumption, strict target validation, DNS pre-resolution with
 // forbidden-class rejection, then the guarded request itself.
 func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent, lease *Lease) (*http.Response, error) {
+	// F5: snapshot BEFORE any authorization, verification, resolution, or
+	// async work; every check and the executed request use only the clone,
+	// so caller mutation after entry cannot alter the executed operation.
+	if intent != nil {
+		intent = proto.Clone(intent).(*edgev1.Intent)
+	}
+	if e.verify == nil {
+		return nil, fmt.Errorf("%w: scope verifier unconfigured (F6 guard)", ErrLeaseInvalid)
+	}
+	if err := e.verify(intent.GetScope()); err != nil {
+		return nil, fmt.Errorf("%w: scope verification failed at execution admission: %v", ErrLeaseInvalid, err)
+	}
 	req := intent.GetHttp()
 	if intent == nil || intent.GetCapability() != edgev1.Capability_CAP_RECON_HTTP || req == nil {
 		return nil, fmt.Errorf("%w: intent is not a CAP_RECON_HTTP request", ErrEgressDenied)
