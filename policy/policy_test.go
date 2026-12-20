@@ -25,7 +25,7 @@ func baseValidScope(t *testing.T, priv ed25519.PrivateKey) *edgev1.SignedScope {
 	t.Helper()
 	sc := &edgev1.SignedScope{
 		ScopeId:           "scope-alpha-1",
-		AuthorizedTargets: []string{"api.example.test", "192.0.2.10"},
+		AuthorizedTargets: []string{"api.example.test", "93.184.216.34"},
 		ExcludedTargets:   []string{"admin.example.test"},
 		AllowedPorts:      []uint32{443, 80},
 		MaxRequestsPerSec: 25,
@@ -192,7 +192,7 @@ func TestEvaluate_PolicyDecisions(t *testing.T) {
 				IntentId:   "int-4",
 				Capability: edgev1.Capability_CAP_RECON_PORTSCAN,
 				Request: &edgev1.Intent_Portscan{
-					Portscan: &edgev1.PortScanRequest{Target: "192.0.2.10", Ports: []uint32{22}},
+					Portscan: &edgev1.PortScanRequest{Target: "93.184.216.34", Ports: []uint32{22}},
 				},
 				Scope: sc,
 			},
@@ -230,7 +230,7 @@ func TestEvaluate_PolicyDecisions(t *testing.T) {
 				IntentId:   "int-7",
 				Capability: edgev1.Capability_CAP_RECON_PORTSCAN,
 				Request: &edgev1.Intent_Portscan{
-					Portscan: &edgev1.PortScanRequest{Target: "192.0.2.10", Ports: []uint32{443}},
+					Portscan: &edgev1.PortScanRequest{Target: "93.184.216.34", Ports: []uint32{443}},
 				},
 				Scope: sc,
 			},

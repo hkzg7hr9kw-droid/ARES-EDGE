@@ -64,3 +64,70 @@ func TestValidateHTTPDestination(t *testing.T) {
 		}
 	}
 }
+
+// TestSpecialUseRangesDeniedByDefault covers every IANA special-purpose
+// block in the destination policy table: none may be reached via an
+// authorized hostname, and never-allowed ranges stay denied even when
+// explicitly listed in the signed scope.
+func TestSpecialUseRangesDeniedByDefault(t *testing.T) {
+	never := []string{
+		"0.1.2.3", "100.64.0.1", "100.127.255.254", "169.254.169.254",
+		"192.0.0.1", "192.0.0.9", "192.0.0.10", "192.0.2.10",
+		"192.31.196.1", "192.52.193.1", "192.88.99.1", "192.175.48.1",
+		"198.18.0.1", "198.51.100.7", "203.0.113.5", "224.0.0.1",
+		"240.0.0.1", "255.255.255.255",
+		"::", "64:ff9b::a9fe:a9fe", "64:ff9b::7f00:1", "64:ff9b:1::1",
+		"100::1", "2001::1", "2001:2::1", "2001:db8::1", "2001:20::1",
+		"2002:a9fe:a9fe::1", "3fff::1", "5f00::1", "fec0::1",
+		"fe80::1", "ff02::1",
+	}
+	for _, s := range never {
+		ip := net.ParseIP(s)
+		if ip == nil {
+			t.Fatalf("bad test IP %q", s)
+		}
+		if !ForbiddenDestinationIP(ip) {
+			t.Errorf("ForbiddenDestinationIP(%s) = false, want true", s)
+		}
+		// Denied via hostname scope and even when explicitly listed.
+		viaName := &edgev1.SignedScope{ScopeId: "s", AuthorizedTargets: []string{"example.com"}, AllowedPorts: []uint32{80, 443}}
+		if DestinationIPAllowed(ip, viaName) {
+			t.Errorf("DestinationIPAllowed(%s, hostname scope) = true, want false", s)
+		}
+		listed := &edgev1.SignedScope{ScopeId: "s", AuthorizedTargets: []string{s}, AllowedPorts: []uint32{80, 443}}
+		if DestinationIPAllowed(ip, listed) {
+			t.Errorf("DestinationIPAllowed(%s, explicitly listed) = true, want false (never-allowed)", s)
+		}
+		if err := ValidateResolvedDestination([]net.IP{ip}, viaName); err == nil {
+			t.Errorf("ValidateResolvedDestination(%s) must fail", s)
+		}
+	}
+	// Explicit-only ranges: allowed only as exact signed targets, including
+	// IPv4-mapped forms matching the signed IPv4 target and vice versa.
+	explicit := []string{"10.0.0.5", "172.16.0.5", "192.168.50.10", "127.0.0.1", "fd00::1", "::1"}
+	for _, s := range explicit {
+		ip := net.ParseIP(s)
+		viaName := &edgev1.SignedScope{ScopeId: "s", AuthorizedTargets: []string{"example.com"}, AllowedPorts: []uint32{80, 443}}
+		if DestinationIPAllowed(ip, viaName) {
+			t.Errorf("DestinationIPAllowed(%s, hostname scope) = true, want false", s)
+		}
+		listed := &edgev1.SignedScope{ScopeId: "s", AuthorizedTargets: []string{s}, AllowedPorts: []uint32{80, 443}}
+		if !DestinationIPAllowed(ip, listed) {
+			t.Errorf("DestinationIPAllowed(%s, explicitly listed) = false, want true", s)
+		}
+	}
+	mapped := &edgev1.SignedScope{ScopeId: "s", AuthorizedTargets: []string{"192.168.50.10"}, AllowedPorts: []uint32{80}}
+	if !DestinationIPAllowed(net.ParseIP("::ffff:192.168.50.10"), mapped) {
+		t.Error("IPv4-mapped form of explicitly signed private target must be allowed")
+	}
+	mapped.ExcludedTargets = []string{"::ffff:192.168.50.10"}
+	if DestinationIPAllowed(net.ParseIP("192.168.50.10"), mapped) {
+		t.Error("exclusion in IPv4-mapped form must deny the IPv4 target")
+	}
+	// Genuinely public addresses remain allowed.
+	for _, s := range []string{"93.184.216.34", "8.8.8.8", "2606:4700:4700::1111", "100.63.255.255", "100.128.0.1"} {
+		if ForbiddenDestinationIP(net.ParseIP(s)) {
+			t.Errorf("ForbiddenDestinationIP(%s) = true, want false (public)", s)
+		}
+	}
+}

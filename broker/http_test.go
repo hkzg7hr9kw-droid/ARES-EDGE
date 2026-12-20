@@ -65,7 +65,7 @@ func TestForbiddenIPClasses(t *testing.T) {
 			t.Fatalf("IP %s must be forbidden", s)
 		}
 	}
-	allowed := []string{"192.0.2.10", "198.51.100.7", "203.0.113.5", "8.8.8.8"}
+	allowed := []string{"93.184.216.34", "8.8.8.8", "2606:4700:4700::1111"}
 	for _, s := range allowed {
 		if forbiddenIP(net.ParseIP(s)) {
 			t.Fatalf("IP %s must not be forbidden", s)
@@ -84,8 +84,8 @@ func TestControlConnBlocksForbiddenAddresses(t *testing.T) {
 	if err := e.controlConn("tcp", "169.254.169.254:80"); err == nil {
 		t.Fatal("dialing the metadata address must be refused at connect time")
 	}
-	if err := e.controlConn("tcp", "192.0.2.10:443"); err != nil {
-		t.Fatalf("dialing a public documentation IP must pass the control hook: %v", err)
+	if err := e.controlConn("tcp", "93.184.216.34:443"); err != nil {
+		t.Fatalf("dialing a public IP must pass the control hook: %v", err)
 	}
 	if err := e.controlConn("tcp", "not-an-address"); err == nil {
 		t.Fatal("undialable address must be refused")
@@ -149,7 +149,7 @@ func startMockEgressWithScope(t *testing.T, sc *edgev1.SignedScope, handler http
 	e := NewHTTPExecutor(b, 2*time.Second)
 	e.resolve = func(ctx context.Context, host string) ([]net.IP, error) {
 		if host == "api.example.test" {
-			return []net.IP{net.ParseIP("192.0.2.10")}, nil
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
 		}
 		if host == "internal.example.test" {
 			return []net.IP{net.ParseIP("10.0.0.5")}, nil

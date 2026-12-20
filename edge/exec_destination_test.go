@@ -59,6 +59,10 @@ func TestHTTPDestinationEnforcement(t *testing.T) {
 		{"hostname resolves link-local v6", httpIntent("http://example.com/", "GET"), resolveTo("fe80::1"), "not an authorized destination"},
 		{"mixed public and private answers", httpIntent("http://example.com/", "GET"), resolveTo("93.184.216.34", "192.168.1.1"), "not an authorized destination"},
 		{"empty resolution fails closed", httpIntent("http://example.com/", "GET"), resolveTo(), "no addresses"},
+		{"hostname resolves CGNAT", httpIntent("http://example.com/", "GET"), resolveTo("100.64.0.1"), "not an authorized destination"},
+		{"hostname resolves NAT64 metadata", httpIntent("http://example.com/", "GET"), resolveTo("64:ff9b::a9fe:a9fe"), "not an authorized destination"},
+		{"hostname resolves 6to4 metadata", httpIntent("http://example.com/", "GET"), resolveTo("2002:a9fe:a9fe::1"), "not an authorized destination"},
+		{"hostname resolves benchmarking", httpIntent("http://example.com/", "GET"), resolveTo("198.18.0.1"), "not an authorized destination"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

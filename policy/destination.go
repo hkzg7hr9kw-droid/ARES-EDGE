@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -14,55 +15,131 @@ import (
 // ErrDestinationDenied reports a refused outbound destination.
 var ErrDestinationDenied = errors.New("policy: destination denied")
 
-// ForbiddenDestinationIP reports whether ip belongs to a class outbound
-// recon traffic must never reach indirectly: loopback, private, link-local
-// (including 169.254.169.254), multicast, or unspecified. The 0.0.0.0/8
-// "this host" range and IPv4-mapped forms are covered via normalization.
-func ForbiddenDestinationIP(ip net.IP) bool {
+// Destination classification policy (F1).
+//
+// Source of truth: IANA IPv4 Special-Purpose Address Registry and IPv6
+// Special-Purpose Address Registry, accessed 2026-12-20. Those registries
+// distinguish Destination, Forwardable, and Globally Reachable properties;
+// not every special-purpose block is non-routable (for example
+// 192.0.0.9/32 and 192.0.0.10/32 are globally reachable exceptions inside
+// 192.0.0.0/24, and the NAT64 well-known prefix 64:ff9b::/96 is globally
+// reachable). ARES intentionally applies a conservative deny-all policy to
+// the special-purpose blocks below regardless: outbound recon may reach a
+// globally routable public address, or an explicitly signed exact
+// private/loopback lab address, and nothing else. That is a security
+// policy choice, not a claim that every listed block is technically
+// non-routable. Translation/transition prefixes (NAT64, 6to4, Teredo) are
+// denied outright rather than decoding embedded IPv4, so an embedded
+// forbidden destination can never be reached through translation semantics.
+// IsGlobalUnicast is deliberately not used as the policy: it reports true
+// for CGNAT, documentation, benchmarking, NAT64, and RFC1918/ULA space.
+
+// explicitOnlyPrefixes may be reached only when that exact IP is an
+// explicitly signed target (deliberate private lab scope).
+var explicitOnlyPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),     // RFC1918 private
+	netip.MustParsePrefix("172.16.0.0/12"),  // RFC1918 private
+	netip.MustParsePrefix("192.168.0.0/16"), // RFC1918 private
+	netip.MustParsePrefix("127.0.0.0/8"),    // loopback
+	netip.MustParsePrefix("fc00::/7"),       // unique-local
+	netip.MustParsePrefix("::1/128"),        // loopback
+}
+
+// neverAllowedPrefixes are denied even when explicitly listed in a scope.
+var neverAllowedPrefixes = []netip.Prefix{
+	// IPv4 special-purpose (IANA registry).
+	netip.MustParsePrefix("0.0.0.0/8"),       // "this host on this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT shared address space
+	netip.MustParsePrefix("169.254.0.0/16"),  // link-local incl. cloud metadata
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments (conservative: incl. .9/.10 exceptions)
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1 documentation
+	netip.MustParsePrefix("192.31.196.0/24"), // AS112-v4
+	netip.MustParsePrefix("192.52.193.0/24"), // AMT
+	netip.MustParsePrefix("192.88.99.0/24"),  // deprecated 6to4 relay anycast
+	netip.MustParsePrefix("192.175.48.0/24"), // direct delegation AS112
+	netip.MustParsePrefix("198.18.0.0/15"),   // benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2 documentation
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3 documentation
+	netip.MustParsePrefix("224.0.0.0/4"),     // multicast
+	netip.MustParsePrefix("240.0.0.0/4"),     // reserved (incl. 255.255.255.255)
+	// IPv6 special-purpose (IANA registry).
+	netip.MustParsePrefix("::/128"),         // unspecified
+	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known (embedded IPv4)
+	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use
+	netip.MustParsePrefix("100::/64"),       // discard-only
+	netip.MustParsePrefix("2001::/23"),      // IETF protocol assignments (Teredo, benchmarking, ORCHID, AMT, AS112, ...)
+	netip.MustParsePrefix("2001:db8::/32"),  // documentation
+	netip.MustParsePrefix("2002::/16"),      // 6to4 (embedded IPv4)
+	netip.MustParsePrefix("3fff::/20"),      // documentation
+	netip.MustParsePrefix("5f00::/16"),      // SRv6 SIDs
+	netip.MustParsePrefix("fec0::/10"),      // site-local (deprecated)
+	netip.MustParsePrefix("fe80::/10"),      // link-local
+	netip.MustParsePrefix("ff00::/8"),       // multicast
+}
+
+// normalizeIP canonicalizes ip for classification and exact-match
+// comparison: IPv4-mapped IPv6 forms unmap to IPv4. Returns false for
+// nil/invalid addresses (fail closed).
+func normalizeIP(ip net.IP) (netip.Addr, bool) {
 	if ip == nil {
-		return true
+		return netip.Addr{}, false
 	}
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-		if ip[0] == 0 {
-			return true // 0.0.0.0/8
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func inPrefixes(addr netip.Addr, prefixes []netip.Prefix) bool {
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
 		}
 	}
-	return ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() ||
-		ip.IsUnspecified()
+	return false
+}
+
+// ForbiddenDestinationIP reports whether ip is not a globally routable
+// public destination under the policy above: private/loopback (explicit
+// signed target only) and every never-allowed special-use range.
+func ForbiddenDestinationIP(ip net.IP) bool {
+	addr, ok := normalizeIP(ip)
+	if !ok {
+		return true
+	}
+	return inPrefixes(addr, explicitOnlyPrefixes) || inPrefixes(addr, neverAllowedPrefixes)
 }
 
 // ExplicitIPTargetAuthorized reports whether ip itself is an exact-match
-// authorized target in the signed scope (exclusions win). Hostname
-// authorization never implies this: a name resolving to a private address
-// is not an explicitly authorized private target.
+// authorized target in the signed scope (exclusions win, compared after
+// IP normalization so alternate forms cannot evade an exclusion).
+// Hostname authorization never implies this: a name resolving to a private
+// address is not an explicitly authorized private target.
 func ExplicitIPTargetAuthorized(ip net.IP, sc *edgev1.SignedScope) bool {
-	if ip == nil || sc == nil {
+	addr, ok := normalizeIP(ip)
+	if !ok || sc == nil {
 		return false
 	}
-	return targetAuthorized(ip.String(), sc)
+	return targetAuthorized(addr.String(), sc)
 }
 
 // DestinationIPAllowed is the scope-driven destination rule: public
 // addresses are allowed; private/loopback addresses only when that exact
-// IP is an explicitly signed target (deliberate lab scope). Link-local
-// (incl. cloud metadata), multicast, unspecified, and 0.0.0.0/8 are never
-// allowed, even if listed.
+// IP is an explicitly signed target (deliberate lab scope). Every other
+// special-use range is never allowed, even if listed.
 func DestinationIPAllowed(ip net.IP, sc *edgev1.SignedScope) bool {
-	if ip == nil {
+	addr, ok := normalizeIP(ip)
+	if !ok {
 		return false
 	}
-	if !ForbiddenDestinationIP(ip) {
-		return true
-	}
-	if !(ip.IsPrivate() || ip.IsLoopback()) {
+	if inPrefixes(addr, neverAllowedPrefixes) {
 		return false
 	}
-	return ExplicitIPTargetAuthorized(ip, sc)
+	if inPrefixes(addr, explicitOnlyPrefixes) {
+		return ExplicitIPTargetAuthorized(ip, sc)
+	}
+	return true
 }
 
 // ValidateResolvedDestination denies unless every resolved address is
