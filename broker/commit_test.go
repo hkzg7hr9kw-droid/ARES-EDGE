@@ -223,3 +223,55 @@ func TestCommitExecutionCommitFirstSerializesGenerationUpdate(t *testing.T) {
 	}
 	lease.Release()
 }
+
+// Deadline at the commit point: commitLockedHook pauses inside the critical
+// section; the lease deadline passes while paused. On resume, the final
+// synchronous deadline check (immediately before the CAS, after the hook)
+// must kill the lease and fail the commit — the CAS must never consume an
+// expired lease. (Planner-level zero-frame assertion for expiry lives in
+// planner/commit_gate_test.go.)
+func TestCommitExecutionDeadlineExpiresWhileHookPaused(t *testing.T) {
+	b, _, sc := newTestBroker(t, 100)
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), 150*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AuthorizeExecution(lease, intent); err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	b.commitLockedHook = func() {
+		close(entered)
+		<-release
+	}
+	commitErr := make(chan error, 1)
+	go func() { commitErr <- b.CommitExecution(context.Background(), lease, intent) }()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("commit never entered critical section")
+	}
+	// Let the deadline pass while the hook is blocked inside b.mu.
+	time.Sleep(300 * time.Millisecond)
+	close(release)
+
+	select {
+	case err := <-commitErr:
+		if err == nil {
+			t.Fatal("commit succeeded after deadline expired during hook pause")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("commit never returned after release")
+	}
+	if got := lease.state.lifecycle.Load(); got != leaseKilled {
+		t.Fatalf("state=%d, want leaseKilled (%d); lease must never reach leaseConsumed (%d)", got, leaseKilled, leaseConsumed)
+	}
+	lease.Release()
+	if lease.Consume() {
+		t.Fatal("expired lease resurrected after failed commit")
+	}
+}

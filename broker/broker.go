@@ -190,8 +190,10 @@ type Broker struct {
 	// production; set only by broker package tests before use.
 	// commitBeforeLockHook runs in CommitExecution after digest
 	// computation and before b.mu acquisition. commitLockedHook runs
-	// inside the commit critical section (b.mu held) immediately before
-	// the Active→Consumed CAS; it must never call broker methods.
+	// inside the commit critical section (b.mu held) after authorization
+	// and the ctx check, before the final synchronous deadline check that
+	// immediately precedes the Active→Consumed CAS; it must never call
+	// broker methods.
 	commitBeforeLockHook func()
 	commitLockedHook     func()
 }
@@ -607,11 +609,15 @@ func (b *Broker) CommitExecution(ctx context.Context, lease *Lease, intent *edge
 	if ctx.Err() != nil {
 		return fmt.Errorf("%w: execution context cancelled before commit: %v", ErrLeaseInvalid, ctx.Err())
 	}
-	if expireLease(lease) {
-		return fmt.Errorf("%w: lease deadline passed before commit", ErrLeaseInvalid)
-	}
 	if b.commitLockedHook != nil {
 		b.commitLockedHook()
+	}
+	// Final synchronous deadline check immediately before the CAS, with
+	// no callback or avoidable operation between them: a deadline passing
+	// while the hook above was blocked still kills the lease here rather
+	// than letting the CAS consume an expired lease.
+	if expireLease(lease) {
+		return fmt.Errorf("%w: lease deadline passed before commit", ErrLeaseInvalid)
 	}
 	if !lease.state.transition(leaseConsumed) {
 		// Lost the terminal transition to the lock-free watchdog kill, a
