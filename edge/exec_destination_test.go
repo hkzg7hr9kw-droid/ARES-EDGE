@@ -3,10 +3,14 @@ package edge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	edgev1 "ares/proto/ares/edge/v1"
@@ -192,3 +196,63 @@ func TestPortScanDestinationEnforcement(t *testing.T) {
 }
 
 var _ = edgev1.Capability_CAP_RECON_HTTP
+
+func TestHTTPDowngradeRedirectRejected(t *testing.T) {
+	intent := httpIntent("https://example.com/redir", "GET")
+	intent.GetHttp().Headers = map[string]string{"Authorization": "Bearer secret", "X-Api-Key": "secret"}
+	stub := &redirectStub{location: "http://example.com/next"}
+	exec := &HTTPExecutor{RoundTripper: stub, Resolve: resolveTo("93.184.216.34")}
+	if _, err := exec.Execute(context.Background(), intent); err == nil || !strings.Contains(err.Error(), "downgrade") {
+		t.Fatalf("https->http downgrade must be rejected, got %v", err)
+	}
+	if stub.calls != 1 || stub.second != nil {
+		t.Fatal("downgrade hop must never be transmitted")
+	}
+}
+
+// TestHTTPRedirectHeadersOnWire uses real recording servers: a cross-port
+// redirect must arrive without credential headers actually transmitted.
+func TestHTTPRedirectHeadersOnWire(t *testing.T) {
+	var secondAuth, secondKey, secondCustom atomic.Value
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondAuth.Store(r.Header.Get("Authorization"))
+		secondKey.Store(r.Header.Get("X-Api-Key"))
+		secondCustom.Store(r.Header.Get("X-Custom"))
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer second.Close()
+	_, secondPortStr, _ := net.SplitHostPort(strings.TrimPrefix(second.URL, "http://"))
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, second.URL+"/next", http.StatusFound)
+	}))
+	defer first.Close()
+	_, firstPortStr, _ := net.SplitHostPort(strings.TrimPrefix(first.URL, "http://"))
+	firstPort, _ := strconv.Atoi(firstPortStr)
+	secondPort, _ := strconv.Atoi(secondPortStr)
+
+	intent := httpIntent(fmt.Sprintf("http://127.0.0.1:%d/redir", firstPort), "GET")
+	intent.Scope = testScope("127.0.0.1")
+	intent.Scope.AllowedPorts = []uint32{uint32(firstPort), uint32(secondPort)}
+	intent.GetHttp().Headers = map[string]string{
+		"Authorization": "Bearer secret",
+		"X-Api-Key":     "secret",
+		"X-Custom":      "keep",
+	}
+	exec := &HTTPExecutor{}
+	summary, err := exec.Execute(context.Background(), intent)
+	if err != nil {
+		t.Fatalf("cross-port redirect to signed private target must succeed: %v", err)
+	}
+	if !strings.Contains(summary, "status=200") {
+		t.Fatalf("unexpected summary %q", summary)
+	}
+	if v := secondAuth.Load(); v != "" {
+		t.Fatalf("Authorization transmitted across origins: %v", v)
+	}
+	if v := secondKey.Load(); v != "" {
+		t.Fatalf("X-Api-Key transmitted across origins: %v", v)
+	}
+	if v := secondCustom.Load(); v != "keep" {
+		t.Fatalf("non-sensitive header lost on wire: %v", v)
+	}
+}

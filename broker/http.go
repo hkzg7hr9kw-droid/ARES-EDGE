@@ -25,11 +25,6 @@ const maxRedirectHops = 10
 // authorized target cannot exhaust memory before the lease watchdog fires.
 const maxResponseBodyBytes = int64(1) << 20
 
-// sensitiveRedirectHeaders are stripped from a redirect request when the hop
-// changes host: the scope authorizes each target, but it never authorizes
-// replaying the intent's credentials at a different one.
-var sensitiveRedirectHeaders = []string{"Authorization", "Cookie", "Proxy-Authorization"}
-
 // ErrEgressDenied reports a refused outbound HTTP target or hop.
 var ErrEgressDenied = errors.New("broker: HTTP egress denied")
 
@@ -197,10 +192,8 @@ func (e *HTTPExecutor) redirectPolicy(req *http.Request, via []*http.Request) er
 	if !ok || sc == nil {
 		return fmt.Errorf("%w: no signed scope bound to redirect target", ErrEgressDenied)
 	}
-	if req.URL.Host != via[len(via)-1].URL.Host {
-		for _, h := range sensitiveRedirectHeaders {
-			req.Header.Del(h)
-		}
+	if err := policy.CheckRedirectHop(req, via[len(via)-1]); err != nil {
+		return err
 	}
 	return ValidateHTTPTarget(req.URL.String(), sc)
 }

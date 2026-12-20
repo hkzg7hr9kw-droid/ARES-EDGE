@@ -340,3 +340,33 @@ func TestExecuteCapsResponseBodyReads(t *testing.T) {
 		t.Fatalf("readable body = %d bytes, want capped at %d", n, maxResponseBodyBytes)
 	}
 }
+
+func TestRedirectPolicyRejectsDowngrade(t *testing.T) {
+	sc := &edgev1.SignedScope{
+		ScopeId:           "s",
+		AuthorizedTargets: []string{"api.example.test"},
+		AllowedPorts:      []uint32{80, 443},
+	}
+	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second)
+	first, _ := http.NewRequest("GET", "https://api.example.test/a", nil)
+	first = first.WithContext(context.WithValue(context.Background(), scopeContextKey{}, sc))
+	first.Header.Set("Authorization", "Bearer secret")
+	first.Header.Set("X-Api-Key", "secret")
+	down, _ := http.NewRequest("GET", "http://api.example.test/b", nil)
+	down = down.WithContext(first.Context())
+	down.Header = first.Header.Clone()
+	if err := e.redirectPolicy(down, []*http.Request{first}); err == nil {
+		t.Fatal("https->http downgrade hop must be rejected")
+	}
+	// Cross-origin hop strips API-key headers too.
+	sc.AuthorizedTargets = append(sc.AuthorizedTargets, "mirror.example.test")
+	cross, _ := http.NewRequest("GET", "https://mirror.example.test/b", nil)
+	cross = cross.WithContext(first.Context())
+	cross.Header = first.Header.Clone()
+	if err := e.redirectPolicy(cross, []*http.Request{first}); err != nil {
+		t.Fatalf("in-scope cross-origin hop must be allowed: %v", err)
+	}
+	if cross.Header.Get("Authorization") != "" || cross.Header.Get("X-Api-Key") != "" {
+		t.Fatalf("credential headers crossed origin: %v", cross.Header)
+	}
+}

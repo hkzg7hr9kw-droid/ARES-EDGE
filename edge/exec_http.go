@@ -41,8 +41,6 @@ type HTTPExecutor struct {
 
 var httpMethods = map[string]bool{"GET": true, "HEAD": true}
 
-var sensitiveRedirectHeaders = []string{"Authorization", "Cookie", "Proxy-Authorization"}
-
 func (e *HTTPExecutor) resolve(ctx context.Context, host string) ([]net.IP, error) {
 	if e.Resolve != nil {
 		return e.Resolve(ctx, host)
@@ -190,10 +188,8 @@ func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent) (stri
 			if len(via) > maxRedirects {
 				return fmt.Errorf("edge: exceeded %d redirects", maxRedirects)
 			}
-			if next.URL.Host != via[len(via)-1].URL.Host {
-				for _, h := range sensitiveRedirectHeaders {
-					next.Header.Del(h)
-				}
+			if err := policy.CheckRedirectHop(next, via[len(via)-1]); err != nil {
+				return err
 			}
 			// Revalidate scheme/host/port/userinfo and resolved IPs for
 			// every hop; a redirect cannot escape the signed scope.
