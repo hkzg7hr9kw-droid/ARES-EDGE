@@ -303,3 +303,64 @@ func TestCommitExecutionDeadlineExpiresWhileHookPaused(t *testing.T) {
 		t.Fatal("expired lease resurrected after failed commit")
 	}
 }
+
+// Cancellation at the exact commit boundary: commitLockedHook pauses
+// inside the critical section after the earlier ctx.Err() check has
+// already passed; the context is cancelled while paused. On resume, only
+// the final ctx.Err() check immediately before the CAS can prevent
+// consumption. Removing that final check makes this test fail: the CAS
+// would consume the lease despite the cancellation. Semantics: the lease
+// remains Active (consistent with cancellation at the earlier checks);
+// the caller Releases it, as planner dispatch does on commit failure.
+// (Planner-level zero-frame cancellation assertion lives in
+// planner/commit_gate_test.go.)
+func TestCommitExecutionCancelledWhileHookPaused(t *testing.T) {
+	b, _, sc := newTestBroker(t, 100)
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AuthorizeExecution(lease, intent); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	b.commitLockedHook = func() {
+		close(entered)
+		<-release
+	}
+	commitErr := make(chan error, 1)
+	go func() { commitErr <- b.CommitExecution(ctx, lease, intent) }()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("commit never entered critical section")
+	}
+	// Cancel while the hook is blocked inside b.mu, after every earlier
+	// cancellation check has passed.
+	cancel()
+	if got := lease.state.lifecycle.Load(); got != leaseActive {
+		t.Fatalf("state=%d during hook pause, want leaseActive (%d)", got, leaseActive)
+	}
+	close(release)
+
+	select {
+	case err := <-commitErr:
+		if err == nil {
+			t.Fatal("commit succeeded after cancellation during hook pause")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("commit never returned after release")
+	}
+	if got := lease.state.lifecycle.Load(); got != leaseActive {
+		t.Fatalf("state=%d, want leaseActive (%d); lease must never reach leaseConsumed (%d) on cancellation", got, leaseActive, leaseConsumed)
+	}
+	lease.Release()
+	if lease.Consume() {
+		t.Fatal("cancelled lease resurrected after Release")
+	}
+}

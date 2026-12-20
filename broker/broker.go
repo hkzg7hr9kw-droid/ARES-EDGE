@@ -575,10 +575,12 @@ func expireLease(lease *Lease) bool {
 // or frame emission. Final validation and consumption happen in ONE
 // critical section under b.mu, in order: authorizeLocked (binding digest,
 // policy generation validated against the current b.generation, lifecycle,
-// provider revocation/health/current scope/scope expiry), ctx.Err(),
-// synchronous deadline enforcement (expired ⇒ CAS Active→Killed, fail,
-// watchdog-independent), then CAS Active→Consumed as the linearization
-// point. SetPolicyGeneration takes b.mu, so exactly one ordering occurs:
+// provider revocation/health/current scope/scope expiry), then — after
+// the test hook — the final synchronous deadline enforcement (expired ⇒
+// CAS Active→Killed, fail, watchdog-independent) and final ctx.Err()
+// check, both immediately before CAS Active→Consumed as the linearization
+// point, with no callback or avoidable operation between the final checks
+// and the CAS. SetPolicyGeneration takes b.mu, so exactly one ordering occurs:
 // a generation update published first makes authorizeLocked reject the
 // stale lease; a commit first consumes the lease under the old generation
 // before the update can proceed. There is no interleaving where validation
@@ -588,13 +590,18 @@ func expireLease(lease *Lease) bool {
 // The watchdog kill remains lock-free and arbitrates against the commit
 // CAS: a kill winning the terminal transition makes the commit CAS fail.
 //
-// Cancellation-versus-commit race semantics: cancellation (or kill,
-// expiry) observed before the CAS prevents commitment and no execution
-// may follow. Cancellation after a successful CAS does not un-commit: the
-// lease is Consumed (terminal), the caller may proceed to emit/execute
-// exactly once, and downstream waits observe ctx normally. There is no
-// retry under a committed lease; an emit/execute failure after commitment
-// leaves the lease Consumed, never resurrected.
+// Cancellation-versus-commit race semantics: cancellation observed at
+// the final ctx.Err() check immediately before the CAS wins — commitment
+// fails, the lease is never Consumed, and no execution may follow. (The
+// lease remains Active, consistent with cancellation observed at the
+// earlier pre-commit checks; the caller decides whether to Release it —
+// planner dispatch does — and the watchdog still bounds its lifetime.
+// Deadline expiry at the same boundary is different: it kills the lease
+// synchronously, as above.) Cancellation after a successful CAS does not
+// un-commit: the lease is Consumed (terminal), the caller may proceed to
+// emit/execute exactly once, and downstream waits observe ctx normally.
+// There is no retry under a committed lease; an emit/execute failure
+// after commitment leaves the lease Consumed, never resurrected.
 //
 // Revocation boundary (explicit limitation): as documented on
 // authorizeLocked, provider revocation is mutated outside b.mu and is NOT
@@ -628,12 +635,16 @@ func (b *Broker) CommitExecution(ctx context.Context, lease *Lease, intent *edge
 	if b.commitLockedHook != nil {
 		b.commitLockedHook()
 	}
-	// Final synchronous deadline check immediately before the CAS, with
-	// no callback or avoidable operation between them: a deadline passing
-	// while the hook above was blocked still kills the lease here rather
-	// than letting the CAS consume an expired lease.
+	// Final synchronous deadline and cancellation checks immediately
+	// before the CAS, with no callback or avoidable operation between
+	// them and the CAS: a deadline passing or a cancellation landing
+	// while the hook above was blocked still prevents consumption here
+	// rather than letting the CAS consume an expired or cancelled lease.
 	if expireLease(lease) {
 		return fmt.Errorf("%w: lease deadline passed before commit", ErrLeaseInvalid)
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w: execution context cancelled before commit: %v", ErrLeaseInvalid, ctx.Err())
 	}
 	if !lease.state.transition(leaseConsumed) {
 		// Lost the terminal transition to the lock-free watchdog kill, a
