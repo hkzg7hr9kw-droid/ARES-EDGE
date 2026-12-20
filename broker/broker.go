@@ -78,11 +78,31 @@ type leaseState struct {
 	target       string
 	method       string
 
-	consumed   atomic.Bool
-	killed     atomic.Bool
+	// lifecycle is the single atomic lease state (R2). Exactly one terminal
+	// transition out of leaseActive can win: consumption, watchdog kill, and
+	// release arbitrate through one CAS, so a kill racing a consume cannot
+	// lose to a stale check-then-act sequence.
+	lifecycle  atomic.Uint32
 	killReason atomic.Pointer[string]
-	released   chan struct{}
-	releaseOne sync.Once
+	// watchdogStop is closed by Release to stop watchdog enforcement; it is
+	// separate from lifecycle so releasing a consumed/killed lease still
+	// stops the watchdog without changing the terminal state.
+	watchdogStop chan struct{}
+	stopOnce     sync.Once
+}
+
+// Lease lifecycle states. leaseActive is the only non-terminal state.
+const (
+	leaseActive uint32 = iota
+	leaseConsumed
+	leaseKilled
+	leaseReleased
+)
+
+// transition attempts the single terminal transition out of leaseActive.
+// It reports whether this call won; terminal leases never transition again.
+func (s *leaseState) transition(to uint32) bool {
+	return s.lifecycle.CompareAndSwap(leaseActive, to)
 }
 
 // Lease is a single-use dispatch authorization bound to the policy
@@ -117,23 +137,26 @@ func (l *Lease) KillReason() string {
 	return ""
 }
 
-// Consume marks the lease used. It succeeds exactly once across the lease
-// and all copies of it, and only if the watchdog has not killed the lease;
-// single-use, fail-closed.
+// Consume marks the lease used. It succeeds only on the atomic
+// Active→Consumed transition, exactly once across the lease and all copies
+// of it; a watchdog kill or release that wins the transition first makes
+// consumption fail. Single-use, fail-closed.
 func (l *Lease) Consume() bool {
-	if l == nil || l.state == nil || l.state.killed.Load() {
+	if l == nil || l.state == nil {
 		return false
 	}
-	return l.state.consumed.CompareAndSwap(false, true)
+	return l.state.transition(leaseConsumed)
 }
 
-// Release ends watchdog enforcement after successful completion. It does not
-// resurrect a consumed or killed lease for execution.
+// Release ends watchdog enforcement after successful completion and, on an
+// active lease, wins the Active→Released terminal transition. It never
+// resurrects a consumed or killed lease for execution.
 func (l *Lease) Release() {
 	if l == nil || l.state == nil {
 		return
 	}
-	l.state.releaseOne.Do(func() { close(l.state.released) })
+	l.state.transition(leaseReleased)
+	l.state.stopOnce.Do(func() { close(l.state.watchdogStop) })
 }
 
 // Broker admits approved intents for execution. All admission decisions run
@@ -328,7 +351,7 @@ func (b *Broker) Dispatch(
 				scopeDigest:  scopeDigest,
 				target:       target,
 				method:       method,
-				released:     make(chan struct{}),
+				watchdogStop: make(chan struct{}),
 			}}
 			go b.watchdog(lease, ctx)
 		}
@@ -373,12 +396,12 @@ func (b *Broker) watchdog(lease *Lease, dispatchCtx context.Context) {
 		b.killLease(lease, "intent ttl expired")
 	case <-dispatchCtx.Done():
 		b.killLease(lease, "dispatch context cancelled")
-	case <-lease.state.released:
+	case <-lease.state.watchdogStop:
 	}
 }
 
 func (b *Broker) killLease(lease *Lease, reason string) {
-	if lease.state.killed.CompareAndSwap(false, true) {
+	if lease.state.transition(leaseKilled) {
 		lease.state.killReason.Store(&reason)
 		if b.OnLeaseExpired != nil {
 			b.OnLeaseExpired(lease)
@@ -419,11 +442,14 @@ func (b *Broker) AuthorizeExecution(lease *Lease, intent *edgev1.Intent) error {
 		target != lease.state.target || method != lease.state.method {
 		return fmt.Errorf("%w: lease is not bound to the presented intent (digest/target/capability/method/scope mismatch)", ErrLeaseInvalid)
 	}
-	if lease.state.killed.Load() {
+	switch lease.state.lifecycle.Load() {
+	case leaseActive:
+	case leaseKilled:
 		return fmt.Errorf("%w: lease killed by watchdog: %s", ErrLeaseInvalid, lease.KillReason())
-	}
-	if lease.state.consumed.Load() {
+	case leaseConsumed:
 		return fmt.Errorf("%w: lease already consumed", ErrLeaseInvalid)
+	default:
+		return fmt.Errorf("%w: lease released", ErrLeaseInvalid)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()

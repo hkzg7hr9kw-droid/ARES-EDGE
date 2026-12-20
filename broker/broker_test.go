@@ -319,7 +319,13 @@ func TestLeaseReleaseStopsWatchdogWithoutKill(t *testing.T) {
 	if kills.Load() != 0 {
 		t.Fatalf("released lease must not be killed, got %d kills", kills.Load())
 	}
-	if err := b.AuthorizeExecution(lease, intent); err != nil {
-		t.Fatalf("released-but-unconsumed lease stays valid for its authorized execution: %v", err)
+	// R2: Released is a terminal lifecycle state; a released lease no
+	// longer authorizes or consumes (all production callers release only
+	// after a terminal dispatch outcome).
+	if err := b.AuthorizeExecution(lease, intent); err == nil {
+		t.Fatal("released lease must not authorize execution (terminal state)")
+	}
+	if lease.Consume() {
+		t.Fatal("released lease must not consume (terminal state)")
 	}
 }
