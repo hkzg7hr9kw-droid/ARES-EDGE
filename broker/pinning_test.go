@@ -44,7 +44,7 @@ func pinningRun(t *testing.T, sc *edgev1.SignedScope, rawURL string, resolve fun
 		healthy: true,
 	}
 	b := New(state)
-	e := NewHTTPExecutor(b, 2*time.Second, testVerifier())
+	e := NewHTTPExecutor(b, 2*time.Second, testKeyRing())
 	if resolve != nil {
 		e.resolve = resolve
 	}

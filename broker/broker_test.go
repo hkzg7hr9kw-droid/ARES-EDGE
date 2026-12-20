@@ -52,9 +52,9 @@ func (m *mockState) HITLCapabilities() map[edgev1.Capability]bool {
 // Fixed test signing key so tests exercise the real F6 verifier.
 var testPriv = ed25519.NewKeyFromSeed([]byte("ares-broker-test-seed-32-bytes!!"))
 
-func testVerifier() ScopeVerifier {
+func testKeyRing() policy.KeyRing {
 	pub := testPriv.Public().(ed25519.PublicKey)
-	return NewPolicyScopeVerifier(policy.NewStaticKeyRing(map[string]ed25519.PublicKey{"human-key-1": pub}))
+	return policy.NewStaticKeyRing(map[string]ed25519.PublicKey{"human-key-1": pub})
 }
 
 func signedScopeWithTargets(t *testing.T, scopeID string, maxPerSec uint32, targets ...string) *edgev1.SignedScope {

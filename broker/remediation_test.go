@@ -145,7 +145,7 @@ func TestExecuteSnapshotImmuneToCallerMutation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := NewHTTPExecutor(b, 2*time.Second, testVerifier())
+	e := NewHTTPExecutor(b, 2*time.Second, testKeyRing())
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
@@ -176,7 +176,8 @@ func TestExecuteSnapshotImmuneToCallerMutation(t *testing.T) {
 	}
 }
 
-// F6: nil verifier, wrong key, and tampered scope all fail closed.
+// F6/R4: nil keyring, wrong key, unknown key ID, invalid signature, and
+// tampered scope all fail closed at execution admission.
 func TestExecuteScopeVerifierGuard(t *testing.T) {
 	b, state, sc, base := remediationSetup(t, func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, "ok")
@@ -193,28 +194,39 @@ func TestExecuteScopeVerifierGuard(t *testing.T) {
 		return err
 	}
 	if err := run(NewHTTPExecutor(b, time.Second, nil), remediationIntent(sc, base+"/x")); err == nil ||
-		!strings.Contains(err.Error(), "verifier unconfigured") {
-		t.Fatalf("nil verifier must fail closed, got %v", err)
+		!strings.Contains(err.Error(), "keyring unconfigured") {
+		t.Fatalf("nil keyring must fail closed, got %v", err)
 	}
 	_, wrongPriv, _ := ed25519.GenerateKey(nilReader{})
-	wrong := NewPolicyScopeVerifier(policy.NewStaticKeyRing(map[string]ed25519.PublicKey{
-		"human-key-1": wrongPriv.Public().(ed25519.PublicKey)}))
+	wrong := policy.NewStaticKeyRing(map[string]ed25519.PublicKey{
+		"human-key-1": wrongPriv.Public().(ed25519.PublicKey)})
 	if err := run(NewHTTPExecutor(b, time.Second, wrong), remediationIntent(sc, base+"/x")); err == nil ||
 		!strings.Contains(err.Error(), "scope verification failed") {
-		t.Fatalf("wrong-key verifier must fail closed, got %v", err)
+		t.Fatalf("wrong-key keyring must fail closed, got %v", err)
 	}
 	// Tamper after signing; register tampered scope so dispatch equality
 	// passes — signature verification at admission must still reject.
 	tampered := remediationIntent(sc, base+"/x")
 	sc.AuthorizedTargets = append(sc.AuthorizedTargets, "10.0.0.1")
 	state.scopes[sc.GetScopeId()] = sc
-	if err := run(NewHTTPExecutor(b, time.Second, testVerifier()), tampered); err == nil ||
+	if err := run(NewHTTPExecutor(b, time.Second, testKeyRing()), tampered); err == nil ||
 		!strings.Contains(err.Error(), "scope verification failed") {
 		t.Fatalf("tampered scope must fail signature verification, got %v", err)
 	}
-	// Nil-ring verifier factory also fails closed.
-	if err := NewPolicyScopeVerifier(nil)(sc); err == nil {
-		t.Fatal("nil keyring verifier must fail closed")
+	// Unknown key ID: keyring without the scope's issuer fails closed.
+	unknown := policy.NewStaticKeyRing(map[string]ed25519.PublicKey{
+		"someone-else": testPriv.Public().(ed25519.PublicKey)})
+	if err := run(NewHTTPExecutor(b, time.Second, unknown), remediationIntent(sc, base+"/x")); err == nil ||
+		!strings.Contains(err.Error(), "scope verification failed") {
+		t.Fatalf("unknown key ID must fail closed, got %v", err)
+	}
+	// Invalid signature bytes fail closed.
+	badSig := remediationIntent(sc, base+"/x")
+	badSig.Scope.Signature = make([]byte, ed25519.SignatureSize)
+	state.scopes[sc.GetScopeId()] = badSig.Scope
+	if err := run(NewHTTPExecutor(b, time.Second, testKeyRing()), badSig); err == nil ||
+		!strings.Contains(err.Error(), "scope verification failed") {
+		t.Fatalf("invalid signature must fail closed, got %v", err)
 	}
 }
 

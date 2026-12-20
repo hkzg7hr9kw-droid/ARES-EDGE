@@ -65,39 +65,34 @@ func validateResolvedIPs(ips []net.IP, sc *edgev1.SignedScope) error {
 // targets included) and re-validates every redirect hop against the signed
 // scope. Test hooks are unexported; production transport construction is
 // internal and cannot be injected.
-// ScopeVerifier verifies a signed scope at execution admission (F6).
-// Implementations must fail closed on unknown keys or bad signatures.
-type ScopeVerifier func(sc *edgev1.SignedScope) error
-
-// NewPolicyScopeVerifier returns a ScopeVerifier performing real Ed25519
-// signature verification against ring (policy.VerifyScopeSignature). A nil
-// ring yields a verifier that always fails closed.
-func NewPolicyScopeVerifier(ring policy.KeyRing) ScopeVerifier {
-	return func(sc *edgev1.SignedScope) error {
-		if ring == nil {
-			return fmt.Errorf("%w: scope verifier keyring unconfigured", ErrLeaseInvalid)
-		}
-		return policy.VerifyScopeSignature(sc, ring)
-	}
-}
-
 type HTTPExecutor struct {
 	Broker  *Broker
 	Timeout time.Duration
 
-	verify  ScopeVerifier
+	// ring is the trusted scope-signing keyring (R4). Verification is
+	// constructed internally from it; there is no injectable verifier.
+	ring    policy.KeyRing
 	resolve func(ctx context.Context, host string) ([]net.IP, error)
 	dial    func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // NewHTTPExecutor builds an executor on top of b with per-request timeout.
-// A ScopeVerifier is REQUIRED (F6): Execute fails closed when verify is
-// nil, and no alternate constructor creates a production-capable executor
-// without scope verification. Broker HTTP execution is not wired into
-// production dispatch paths; wiring it remains blocked on integration
-// review (see PR #28 remediation report).
-func NewHTTPExecutor(b *Broker, timeout time.Duration, verify ScopeVerifier) *HTTPExecutor {
-	e := &HTTPExecutor{Broker: b, Timeout: timeout, verify: verify}
+//
+// R4 trust boundary: the constructor accepts the trusted policy.KeyRing
+// directly and Ed25519 scope verification (policy.VerifyScopeSignature) is
+// constructed internally. There is deliberately no injectable verifier
+// function type, so a permissive implementation cannot satisfy the API and
+// cryptographic verification at execution admission is unavoidable. A nil
+// keyring makes Execute fail closed, and no alternate constructor creates a
+// production-capable executor without verification. Broker HTTP execution
+// is not wired into production dispatch paths; wiring it remains blocked on
+// integration review (see PR #28 remediation report).
+//
+// API change (R4): NewHTTPExecutor(b, timeout, ScopeVerifier) →
+// NewHTTPExecutor(b, timeout, policy.KeyRing); ScopeVerifier and
+// NewPolicyScopeVerifier are removed.
+func NewHTTPExecutor(b *Broker, timeout time.Duration, ring policy.KeyRing) *HTTPExecutor {
+	e := &HTTPExecutor{Broker: b, Timeout: timeout, ring: ring}
 	e.resolve = func(ctx context.Context, host string) ([]net.IP, error) {
 		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil {
@@ -181,10 +176,10 @@ func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent, lease
 	if intent != nil {
 		intent = proto.Clone(intent).(*edgev1.Intent)
 	}
-	if e.verify == nil {
-		return nil, fmt.Errorf("%w: scope verifier unconfigured (F6 guard)", ErrLeaseInvalid)
+	if e.ring == nil {
+		return nil, fmt.Errorf("%w: scope verifier keyring unconfigured (F6/R4 guard)", ErrLeaseInvalid)
 	}
-	if err := e.verify(intent.GetScope()); err != nil {
+	if err := policy.VerifyScopeSignature(intent.GetScope(), e.ring); err != nil {
 		return nil, fmt.Errorf("%w: scope verification failed at execution admission: %v", ErrLeaseInvalid, err)
 	}
 	req := intent.GetHttp()
