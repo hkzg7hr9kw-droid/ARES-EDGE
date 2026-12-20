@@ -224,18 +224,35 @@ func TestCommitExecutionCommitFirstSerializesGenerationUpdate(t *testing.T) {
 	lease.Release()
 }
 
-// Deadline at the commit point: commitLockedHook pauses inside the critical
-// section; the lease deadline passes while paused. On resume, the final
-// synchronous deadline check (immediately before the CAS, after the hook)
-// must kill the lease and fail the commit — the CAS must never consume an
-// expired lease. (Planner-level zero-frame assertion for expiry lives in
-// planner/commit_gate_test.go.)
+// Deadline at the commit point, isolated from the watchdog: watchdog
+// enforcement is stopped first (without changing the Active lifecycle
+// state) and the watchdog goroutine's exit is awaited, so it cannot kill
+// the lease during the pause. commitLockedHook then pauses inside the
+// critical section and the lease deadline passes while paused. On resume,
+// only the final synchronous deadline check (immediately before the CAS,
+// after the hook) can kill the lease and fail the commit — the CAS must
+// never consume an expired lease. Reverting the hook/deadline order makes
+// this test fail: the check would run before the pause (deadline not yet
+// passed) and the CAS would consume the expired lease, since no watchdog
+// remains to kill it. (Planner-level zero-frame assertion for expiry
+// lives in planner/commit_gate_test.go.)
 func TestCommitExecutionDeadlineExpiresWhileHookPaused(t *testing.T) {
 	b, _, sc := newTestBroker(t, 100)
 	intent := httpIntent(sc)
-	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), 150*time.Millisecond)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), 300*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Stop watchdog enforcement without touching lifecycle, and prove the
+	// watchdog goroutine has exited before proceeding.
+	lease.state.stopWatchdog()
+	select {
+	case <-lease.state.watchdogDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watchdog did not exit after stop")
+	}
+	if got := lease.state.lifecycle.Load(); got != leaseActive {
+		t.Fatalf("state=%d after watchdog stop, want leaseActive (%d)", got, leaseActive)
 	}
 	if err := b.AuthorizeExecution(lease, intent); err != nil {
 		t.Fatal(err)
@@ -255,8 +272,14 @@ func TestCommitExecutionDeadlineExpiresWhileHookPaused(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("commit never entered critical section")
 	}
-	// Let the deadline pass while the hook is blocked inside b.mu.
-	time.Sleep(300 * time.Millisecond)
+	// Let the deadline pass while the hook is blocked inside b.mu. The
+	// watchdog is gone, so nothing can kill the lease in this window.
+	if wait := time.Until(lease.state.deadline) + 100*time.Millisecond; wait > 0 {
+		time.Sleep(wait)
+	}
+	if got := lease.state.lifecycle.Load(); got != leaseActive {
+		t.Fatalf("state=%d during hook pause past deadline, want leaseActive (%d): watchdog was not isolated", got, leaseActive)
+	}
 	close(release)
 
 	select {
@@ -269,6 +292,11 @@ func TestCommitExecutionDeadlineExpiresWhileHookPaused(t *testing.T) {
 	}
 	if got := lease.state.lifecycle.Load(); got != leaseKilled {
 		t.Fatalf("state=%d, want leaseKilled (%d); lease must never reach leaseConsumed (%d)", got, leaseKilled, leaseConsumed)
+	}
+	// The kill reason proves the synchronous check did it: the watchdog's
+	// reason is "intent ttl expired".
+	if reason := lease.KillReason(); reason != "lease deadline passed before consumption" {
+		t.Fatalf("kill reason=%q, want synchronous deadline check reason", reason)
 	}
 	lease.Release()
 	if lease.Consume() {

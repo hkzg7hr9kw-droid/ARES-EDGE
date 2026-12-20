@@ -87,7 +87,12 @@ type leaseState struct {
 	// watchdogStop is closed by Release to stop watchdog enforcement; it is
 	// separate from lifecycle so releasing a consumed/killed lease still
 	// stops the watchdog without changing the terminal state.
+	// watchdogDone is closed when the watchdog goroutine returns, so tests
+	// can prove enforcement has actually stopped (a closed stop channel
+	// alone does not: a watchdog that has not run yet could still select
+	// the timer case once both are ready).
 	watchdogStop chan struct{}
+	watchdogDone chan struct{}
 	stopOnce     sync.Once
 }
 
@@ -167,7 +172,14 @@ func (l *Lease) Release() {
 		return
 	}
 	l.state.transition(leaseReleased)
-	l.state.stopOnce.Do(func() { close(l.state.watchdogStop) })
+	l.state.stopWatchdog()
+}
+
+// stopWatchdog ends watchdog enforcement without changing the lifecycle
+// state. Release uses it after its terminal transition; tests use it to
+// isolate synchronous deadline enforcement from the watchdog.
+func (s *leaseState) stopWatchdog() {
+	s.stopOnce.Do(func() { close(s.watchdogStop) })
 }
 
 // Broker admits approved intents for execution. All admission decisions run
@@ -376,6 +388,7 @@ func (b *Broker) Dispatch(
 				target:       target,
 				method:       method,
 				watchdogStop: make(chan struct{}),
+				watchdogDone: make(chan struct{}),
 			}}
 			go b.watchdog(lease, ctx)
 		}
@@ -413,6 +426,9 @@ func (b *Broker) admitRate(scopeID string, maxPerSec uint32) bool {
 // dispatch context is cancelled, is killed and OnLeaseExpired fires. A
 // released lease stops enforcement without a kill.
 func (b *Broker) watchdog(lease *Lease, dispatchCtx context.Context) {
+	if lease.state.watchdogDone != nil {
+		defer close(lease.state.watchdogDone)
+	}
 	timer := time.NewTimer(time.Until(lease.state.deadline))
 	defer timer.Stop()
 	select {
