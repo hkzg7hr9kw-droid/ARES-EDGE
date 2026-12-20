@@ -23,14 +23,15 @@ import (
 // sensitive headers are stripped on cross-origin redirects, and dialing is
 // pinned to validated IPs so DNS cannot rebind between check and connect.
 type HTTPExecutor struct {
-	// RoundTripper overrides the HTTP transport (tests); destination URL
-	// and redirect validation still run, and Resolve (if set) still gates
-	// resolved IPs before the request.
-	RoundTripper http.RoundTripper
-	// Resolve overrides DNS resolution (tests); nil uses the system resolver.
-	Resolve func(ctx context.Context, host string) ([]net.IP, error)
-	// Dial overrides raw TCP dialing to a validated IP:port (tests).
-	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// Test-only injection seams, unexported so production callers cannot
+	// inject an arbitrary transport/resolver/dialer bypassing destination
+	// enforcement (F4). Production construction is &HTTPExecutor{} with
+	// internal transport construction. API change: these fields were
+	// previously exported (RoundTripper/Resolve/Dial); the only in-repo
+	// production caller constructs the zero value.
+	roundTripper    http.RoundTripper
+	resolveOverride func(ctx context.Context, host string) ([]net.IP, error)
+	dialOverride    func(ctx context.Context, network, addr string) (net.Conn, error)
 	// Timeout bounds one request (<= 0 → 5s).
 	Timeout time.Duration
 	// MaxRedirects caps redirect following (<= 0 → 3).
@@ -42,8 +43,8 @@ type HTTPExecutor struct {
 var httpMethods = map[string]bool{"GET": true, "HEAD": true}
 
 func (e *HTTPExecutor) resolve(ctx context.Context, host string) ([]net.IP, error) {
-	if e.Resolve != nil {
-		return e.Resolve(ctx, host)
+	if e.resolveOverride != nil {
+		return e.resolveOverride(ctx, host)
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		return []net.IP{ip}, nil
@@ -70,7 +71,7 @@ func (e *HTTPExecutor) validateDestination(ctx context.Context, rawURL string, s
 	if ip := net.ParseIP(host); ip != nil {
 		return nil // literal already checked by ValidateHTTPDestination
 	}
-	if e.RoundTripper != nil && e.Resolve == nil {
+	if e.roundTripper != nil && e.resolveOverride == nil {
 		return nil // test transport: no real dialing occurs
 	}
 	ips, err := e.resolve(ctx, host)
@@ -87,7 +88,7 @@ func (e *HTTPExecutor) dialPinned(sc *edgev1.SignedScope) func(ctx context.Conte
 		if err != nil {
 			return nil, fmt.Errorf("edge: undialable address %q: %w", addr, err)
 		}
-		dial := e.Dial
+		dial := e.dialOverride
 		if dial == nil {
 			var nd net.Dialer
 			dial = nd.DialContext
@@ -172,9 +173,10 @@ func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent) (stri
 		request.Header.Set(key, req.GetHeaders()[key])
 	}
 
-	transport := e.RoundTripper
+	transport := e.roundTripper
 	if transport == nil {
 		transport = &http.Transport{
+			Proxy:                 nil, // never honor proxy env vars (F4)
 			DialContext:           e.dialPinned(sc),
 			MaxIdleConns:          4,
 			IdleConnTimeout:       10 * time.Second,

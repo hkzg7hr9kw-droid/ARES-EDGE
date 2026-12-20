@@ -24,8 +24,9 @@ type LookupFunc func(ctx context.Context, hostname, recordType string) ([]string
 // it would only hide rebinding evidence from the operator. Connection
 // executors (HTTP/portscan) enforce destination rules on resolved IPs.
 type DNSExecutor struct {
-	// Lookup overrides resolution (tests); nil uses the system resolver.
-	Lookup LookupFunc
+	// lookup overrides resolution (tests only, unexported); nil uses the
+	// system resolver.
+	lookup LookupFunc
 	// Timeout bounds one lookup (<= 0 → 5s).
 	Timeout time.Duration
 	// MaxAnswers caps the returned answer list (<= 0 → 32).
@@ -59,7 +60,7 @@ func (e *DNSExecutor) Execute(ctx context.Context, intent *edgev1.Intent) (strin
 		return "", fmt.Errorf("edge: unsupported DNS record type %q", req.GetRecordType())
 	}
 
-	lookup := e.Lookup
+	lookup := e.lookup
 	if lookup == nil {
 		lookup = systemLookup
 	}

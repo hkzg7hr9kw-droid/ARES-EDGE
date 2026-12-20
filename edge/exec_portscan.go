@@ -21,11 +21,10 @@ type DialFunc func(ctx context.Context, addr string) (net.Conn, error)
 // timeout from TimeoutMs (bounded 1..5000ms), a worker pool cap, and an
 // injectable dialer. Open/closed results only — no banners are captured.
 type PortScanExecutor struct {
-	// Dialer overrides probing (tests); nil uses a plain net.Dialer dialing
-	// scope-validated, pinned IPs.
-	Dialer DialFunc
-	// Resolve overrides DNS resolution (tests); nil uses the system resolver.
-	Resolve func(ctx context.Context, host string) ([]net.IP, error)
+	// Test-only injection seams (unexported, F4); nil uses a plain
+	// net.Dialer dialing scope-validated, pinned IPs and system resolver.
+	dialer          DialFunc
+	resolveOverride func(ctx context.Context, host string) ([]net.IP, error)
 	// MaxPorts caps the port list (<= 0 → 1024).
 	MaxPorts int
 	// MaxPortTimeout bounds the per-port timeout (<= 0 → 5s).
@@ -109,8 +108,8 @@ func (e *PortScanExecutor) Execute(ctx context.Context, intent *edgev1.Intent) (
 		if !policy.DestinationIPAllowed(ip, sc) {
 			return "", fmt.Errorf("edge: portscan target %q is not an authorized destination for this scope", host)
 		}
-	} else if e.Dialer == nil || e.Resolve != nil {
-		resolve := e.Resolve
+	} else if e.dialer == nil || e.resolveOverride != nil {
+		resolve := e.resolveOverride
 		if resolve == nil {
 			resolve = func(ctx context.Context, h string) ([]net.IP, error) {
 				addrs, err := net.DefaultResolver.LookupIPAddr(ctx, h)
@@ -133,7 +132,7 @@ func (e *PortScanExecutor) Execute(ctx context.Context, intent *edgev1.Intent) (
 		}
 		dialHost = ips[0].String()
 	}
-	dialer := e.Dialer
+	dialer := e.dialer
 	if dialer == nil {
 		var nd net.Dialer
 		dialer = func(ctx context.Context, addr string) (net.Conn, error) {

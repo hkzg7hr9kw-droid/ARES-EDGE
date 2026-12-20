@@ -69,7 +69,7 @@ func (s *stubRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 
 func TestHTTPExecutorHappyPath(t *testing.T) {
 	var seen http.Request
-	exec := &HTTPExecutor{RoundTripper: &stubRoundTripper{status: 200, body: "ok", seen: &seen}}
+	exec := &HTTPExecutor{roundTripper: &stubRoundTripper{status: 200, body: "ok", seen: &seen}}
 	summary, err := exec.Execute(context.Background(), httpIntent("https://example.com/status", "get"))
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -95,7 +95,7 @@ func TestHTTPExecutorRejectsBadInput(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			exec := &HTTPExecutor{RoundTripper: &stubRoundTripper{status: 200}}
+			exec := &HTTPExecutor{roundTripper: &stubRoundTripper{status: 200}}
 			_, err := exec.Execute(context.Background(), tc.intent)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected error containing %q, got %v", tc.want, err)
@@ -105,7 +105,7 @@ func TestHTTPExecutorRejectsBadInput(t *testing.T) {
 }
 
 func TestHTTPExecutorTimeout(t *testing.T) {
-	exec := &HTTPExecutor{RoundTripper: &stubRoundTripper{status: 200, delay: time.Second}, Timeout: 50 * time.Millisecond}
+	exec := &HTTPExecutor{roundTripper: &stubRoundTripper{status: 200, delay: time.Second}, Timeout: 50 * time.Millisecond}
 	start := time.Now()
 	_, err := exec.Execute(context.Background(), httpIntent("https://example.com", "GET"))
 	if err == nil {

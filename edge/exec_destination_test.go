@@ -70,7 +70,7 @@ func TestHTTPDestinationEnforcement(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			exec := &HTTPExecutor{RoundTripper: &stubRoundTripper{status: 200}, Resolve: tc.resolve}
+			exec := &HTTPExecutor{roundTripper: &stubRoundTripper{status: 200}, resolveOverride: tc.resolve}
 			_, err := exec.Execute(context.Background(), tc.intent)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
@@ -82,7 +82,7 @@ func TestHTTPDestinationEnforcement(t *testing.T) {
 func TestHTTPExplicitPrivateTargetSucceeds(t *testing.T) {
 	intent := httpIntent("http://192.168.50.10/status", "GET")
 	intent.Scope = testScope("192.168.50.10")
-	exec := &HTTPExecutor{RoundTripper: &stubRoundTripper{status: 200}}
+	exec := &HTTPExecutor{roundTripper: &stubRoundTripper{status: 200}}
 	summary, err := exec.Execute(context.Background(), intent)
 	if err != nil {
 		t.Fatalf("explicitly signed private lab target must succeed: %v", err)
@@ -92,7 +92,7 @@ func TestHTTPExplicitPrivateTargetSucceeds(t *testing.T) {
 	}
 	// The same address via an authorized public hostname is denied.
 	viaName := httpIntent("http://example.com/status", "GET")
-	exec2 := &HTTPExecutor{RoundTripper: &stubRoundTripper{status: 200}, Resolve: resolveTo("192.168.50.10")}
+	exec2 := &HTTPExecutor{roundTripper: &stubRoundTripper{status: 200}, resolveOverride: resolveTo("192.168.50.10")}
 	if _, err := exec2.Execute(context.Background(), viaName); err == nil {
 		t.Fatal("private address reached via public hostname must be denied")
 	}
@@ -100,12 +100,12 @@ func TestHTTPExplicitPrivateTargetSucceeds(t *testing.T) {
 
 func TestHTTPRedirectToLoopbackDenied(t *testing.T) {
 	stub := &redirectStub{location: "http://127.0.0.1:2375/version"}
-	exec := &HTTPExecutor{RoundTripper: stub, Resolve: resolveTo("93.184.216.34")}
+	exec := &HTTPExecutor{roundTripper: stub, resolveOverride: resolveTo("93.184.216.34")}
 	if _, err := exec.Execute(context.Background(), httpIntent("http://example.com/redir", "GET")); err == nil {
 		t.Fatal("redirect to loopback must be denied")
 	}
 	stub2 := &redirectStub{location: "http://169.254.169.254/latest/meta-data/"}
-	exec2 := &HTTPExecutor{RoundTripper: stub2, Resolve: resolveTo("93.184.216.34")}
+	exec2 := &HTTPExecutor{roundTripper: stub2, resolveOverride: resolveTo("93.184.216.34")}
 	if _, err := exec2.Execute(context.Background(), httpIntent("http://example.com/redir", "GET")); err == nil {
 		t.Fatal("redirect to link-local metadata must be denied")
 	}
@@ -121,7 +121,7 @@ func TestHTTPRebindingBetweenHopsDenied(t *testing.T) {
 		return []net.IP{net.ParseIP("10.0.0.5")}, nil // rebind
 	}
 	stub := &redirectStub{location: "http://example.com/next"}
-	exec := &HTTPExecutor{RoundTripper: stub, Resolve: resolve}
+	exec := &HTTPExecutor{roundTripper: stub, resolveOverride: resolve}
 	if _, err := exec.Execute(context.Background(), httpIntent("http://example.com/redir", "GET")); err == nil {
 		t.Fatal("DNS rebinding to a private address on a later hop must be denied")
 	}
@@ -136,7 +136,7 @@ func TestHTTPCrossOriginRedirectStripsSensitiveHeaders(t *testing.T) {
 		"X-Custom":      "keep",
 	}
 	stub := &redirectStub{location: "http://mirror.example.com/next"}
-	exec := &HTTPExecutor{RoundTripper: stub, Resolve: resolveTo("93.184.216.34")}
+	exec := &HTTPExecutor{roundTripper: stub, resolveOverride: resolveTo("93.184.216.34")}
 	if _, err := exec.Execute(context.Background(), intent); err != nil {
 		t.Fatalf("in-scope cross-origin redirect must succeed: %v", err)
 	}
@@ -154,8 +154,8 @@ func TestHTTPCrossOriginRedirectStripsSensitiveHeaders(t *testing.T) {
 func TestPortScanDestinationEnforcement(t *testing.T) {
 	// Hostname resolving to a private address: denied before dialing.
 	exec := &PortScanExecutor{
-		Resolve: resolveTo("10.0.0.5"),
-		Dialer: func(_ context.Context, _ string) (net.Conn, error) {
+		resolveOverride: resolveTo("10.0.0.5"),
+		dialer: func(_ context.Context, _ string) (net.Conn, error) {
 			t.Fatal("dialer must not run for a private-resolution target")
 			return nil, nil
 		},
@@ -166,7 +166,7 @@ func TestPortScanDestinationEnforcement(t *testing.T) {
 	// Explicitly signed private IP target: allowed.
 	intent := portscanIntent("192.168.50.10", 443)
 	intent.Scope = testScope("192.168.50.10")
-	exec2 := &PortScanExecutor{Dialer: func(_ context.Context, addr string) (net.Conn, error) {
+	exec2 := &PortScanExecutor{dialer: func(_ context.Context, addr string) (net.Conn, error) {
 		if addr != "192.168.50.10:443" {
 			return nil, errors.New("refused")
 		}
@@ -182,7 +182,7 @@ func TestPortScanDestinationEnforcement(t *testing.T) {
 	// Metadata address is denied even if listed.
 	intent3 := portscanIntent("169.254.169.254", 80)
 	intent3.Scope = testScope("169.254.169.254")
-	exec3 := &PortScanExecutor{Dialer: func(_ context.Context, _ string) (net.Conn, error) {
+	exec3 := &PortScanExecutor{dialer: func(_ context.Context, _ string) (net.Conn, error) {
 		t.Fatal("dialer must not run for metadata target")
 		return nil, nil
 	}}
@@ -201,7 +201,7 @@ func TestHTTPDowngradeRedirectRejected(t *testing.T) {
 	intent := httpIntent("https://example.com/redir", "GET")
 	intent.GetHttp().Headers = map[string]string{"Authorization": "Bearer secret", "X-Api-Key": "secret"}
 	stub := &redirectStub{location: "http://example.com/next"}
-	exec := &HTTPExecutor{RoundTripper: stub, Resolve: resolveTo("93.184.216.34")}
+	exec := &HTTPExecutor{roundTripper: stub, resolveOverride: resolveTo("93.184.216.34")}
 	if _, err := exec.Execute(context.Background(), intent); err == nil || !strings.Contains(err.Error(), "downgrade") {
 		t.Fatalf("https->http downgrade must be rejected, got %v", err)
 	}
