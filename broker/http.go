@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"ares/policy"
@@ -39,22 +38,13 @@ type scopeContextKey struct{}
 //     the scope's allowed_ports;
 //   - the host must be explicitly authorized by the scope, exclusions win.
 //
-// Host/IP-level SSRF checks (resolution, loopback/private/link-local/
-// multicast/unspecified/metadata rejection) are enforced by
-// validateResolvedIPs and the dial control hook at connection time.
+// Host/IP-level SSRF checks are enforced by validateResolvedIPs and the
+// scope-aware pinned dialer at connection time.
 func ValidateHTTPTarget(rawURL string, sc *edgev1.SignedScope) error {
 	if err := policy.ValidateHTTPDestination(rawURL, sc); err != nil {
 		return fmt.Errorf("%w: %v", ErrEgressDenied, err)
 	}
 	return nil
-}
-
-// forbiddenIP reports whether ip belongs to a class that outbound recon
-// traffic must never reach: loopback, RFC1918/ULA private space, IPv6
-// link-local, link-local (including the 169.254.169.254 metadata address),
-// multicast, or the unspecified address.
-func forbiddenIP(ip net.IP) bool {
-	return policy.ForbiddenDestinationIP(ip)
 }
 
 // validateResolvedIPs denies unless every resolved address is an
@@ -67,20 +57,18 @@ func validateResolvedIPs(ips []net.IP, sc *edgev1.SignedScope) error {
 	return nil
 }
 
-// HTTPExecutor executes admitted CAP_RECON_HTTP intents. The default client
-// resolves DNS up front and re-validates, rejects forbidden IPs again at
-// connect time via the dialer control hook (closing the DNS-rebinding
-// window), and re-validates every redirect hop against the signed scope.
-// All fields are internal; tests inject resolve/dial/client.
+// HTTPExecutor executes admitted CAP_RECON_HTTP intents. Each execution
+// builds a client whose transport dials only scope-validated IPs via the
+// pinned dialer (closing the DNS-rebinding window, explicit private lab
+// targets included) and re-validates every redirect hop against the signed
+// scope. Test hooks are unexported; production transport construction is
+// internal and cannot be injected.
 type HTTPExecutor struct {
 	Broker  *Broker
 	Timeout time.Duration
 
 	resolve func(ctx context.Context, host string) ([]net.IP, error)
 	dial    func(ctx context.Context, network, addr string) (net.Conn, error)
-	client  *http.Client
-	// injectedClient, when true, honors e.client exactly (tests only).
-	injectedClient bool
 }
 
 // NewHTTPExecutor builds an executor on top of b with per-request timeout.
@@ -97,53 +85,13 @@ func NewHTTPExecutor(b *Broker, timeout time.Duration) *HTTPExecutor {
 		}
 		return ips, nil
 	}
-	dialer := &net.Dialer{
-		Timeout: timeout,
-		Control: func(network, address string, _ syscall.RawConn) error {
-			return e.controlConn(network, address)
-		},
-	}
+	// Raw dialing only: destination authorization happens in dialPinned,
+	// which validates the exact IP before handing it here. No blanket
+	// control hook — it cannot see the scope and would reject explicitly
+	// signed private lab targets (F3).
+	dialer := &net.Dialer{Timeout: timeout}
 	e.dial = dialer.DialContext
-	e.client = &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			DialContext:         e.dial,
-			DisableKeepAlives:   true,
-			MaxIdleConnsPerHost: -1,
-		},
-		CheckRedirect: e.redirectPolicy,
-	}
 	return e
-}
-
-// controlConn is the connect-time SSRF gate: it runs after DNS resolution on
-// the exact address being dialed, so a rebinding swap between validation and
-// dial is still rejected.
-func (e *HTTPExecutor) controlConn(network, address string) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return fmt.Errorf("%w: undialable address %q: %v", ErrEgressDenied, address, err)
-	}
-	ip := net.ParseIP(host)
-	if forbiddenIP(ip) {
-		return fmt.Errorf("%w: refusing to dial %q: forbidden IP class", ErrEgressDenied, address)
-	}
-	return nil
-}
-
-// controlConnForScope is controlConn with the scope-driven exception for
-// explicitly signed private lab targets.
-func (e *HTTPExecutor) controlConnForScope(sc *edgev1.SignedScope) func(network, address string, _ syscall.RawConn) error {
-	return func(network, address string, _ syscall.RawConn) error {
-		host, _, err := net.SplitHostPort(address)
-		if err != nil {
-			return fmt.Errorf("%w: undialable address %q: %v", ErrEgressDenied, address, err)
-		}
-		if !policy.DestinationIPAllowed(net.ParseIP(host), sc) {
-			return fmt.Errorf("%w: refusing to dial %q: not an authorized destination for this scope", ErrEgressDenied, address)
-		}
-		return nil
-	}
 }
 
 // dialPinned resolves host, validates every answer against the scope, and
@@ -255,21 +203,18 @@ func (e *HTTPExecutor) Execute(ctx context.Context, intent *edgev1.Intent, lease
 		}
 		outReq.Header.Set(k, req.GetHeaders()[k])
 	}
-	// Per-execution client: dialing is pinned to scope-validated IPs (no
-	// rebinding gap, redirect hops included), while tests may still inject
-	// resolve/dial. A fully injected client is honored as-is.
-	client := e.client
-	if client == nil || !e.injectedClient {
-		timeout := e.Timeout
-		client = &http.Client{
-			Timeout: timeout,
-			Transport: &http.Transport{
-				DialContext:         e.dialPinned(sc),
-				DisableKeepAlives:   true,
-				MaxIdleConnsPerHost: -1,
-			},
-			CheckRedirect: e.redirectPolicy,
-		}
+	// Per-execution client: the real transport, dialing pinned to
+	// scope-validated IPs (no rebinding gap, redirect hops included).
+	// Tests may inject resolve/dial seams only, never a whole client.
+	client := &http.Client{
+		Timeout: e.Timeout,
+		Transport: &http.Transport{
+			Proxy:               nil, // never honor proxy env vars (F4)
+			DialContext:         e.dialPinned(sc),
+			DisableKeepAlives:   true,
+			MaxIdleConnsPerHost: -1,
+		},
+		CheckRedirect: e.redirectPolicy,
 	}
 	resp, err := client.Do(outReq)
 	if err != nil {

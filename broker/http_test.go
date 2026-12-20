@@ -3,6 +3,8 @@ package broker
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"ares/policy"
 	edgev1 "ares/proto/ares/edge/v1"
 )
 
@@ -49,46 +52,6 @@ func TestValidateHTTPTarget(t *testing.T) {
 				t.Fatalf("error must wrap ErrEgressDenied: %v", err)
 			}
 		})
-	}
-}
-
-func TestForbiddenIPClasses(t *testing.T) {
-	forbidden := []string{
-		"127.0.0.1", "127.8.8.8", "::1",
-		"10.1.2.3", "172.16.0.9", "192.168.1.1",
-		"169.254.169.254", "fe80::1",
-		"224.0.0.1", "ff02::1",
-		"0.0.0.0", "::",
-	}
-	for _, s := range forbidden {
-		if !forbiddenIP(net.ParseIP(s)) {
-			t.Fatalf("IP %s must be forbidden", s)
-		}
-	}
-	allowed := []string{"93.184.216.34", "8.8.8.8", "2606:4700:4700::1111"}
-	for _, s := range allowed {
-		if forbiddenIP(net.ParseIP(s)) {
-			t.Fatalf("IP %s must not be forbidden", s)
-		}
-	}
-	if !forbiddenIP(nil) {
-		t.Fatal("nil IP must be forbidden")
-	}
-}
-
-func TestControlConnBlocksForbiddenAddresses(t *testing.T) {
-	e := NewHTTPExecutor(New(&mockState{healthy: true}), time.Second)
-	if err := e.controlConn("tcp", "127.0.0.1:8080"); err == nil {
-		t.Fatal("dialing loopback must be refused at connect time")
-	}
-	if err := e.controlConn("tcp", "169.254.169.254:80"); err == nil {
-		t.Fatal("dialing the metadata address must be refused at connect time")
-	}
-	if err := e.controlConn("tcp", "93.184.216.34:443"); err != nil {
-		t.Fatalf("dialing a public IP must pass the control hook: %v", err)
-	}
-	if err := e.controlConn("tcp", "not-an-address"); err == nil {
-		t.Fatal("undialable address must be refused")
 	}
 }
 
@@ -160,11 +123,6 @@ func startMockEgressWithScope(t *testing.T, sc *edgev1.SignedScope, handler http
 	e.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "tcp", net.JoinHostPort(srvHost, srvPort))
-	}
-	e.client = &http.Client{
-		Timeout:       2 * time.Second,
-		Transport:     &http.Transport{DialContext: e.dial},
-		CheckRedirect: e.redirectPolicy,
 	}
 	return b, e
 }
@@ -368,5 +326,95 @@ func TestRedirectPolicyRejectsDowngrade(t *testing.T) {
 	}
 	if cross.Header.Get("Authorization") != "" || cross.Header.Get("X-Api-Key") != "" {
 		t.Fatalf("credential headers crossed origin: %v", cross.Header)
+	}
+}
+
+// TestExecuteExplicitPrivateTargetRealTransport is the F3 regression test:
+// with the real NewHTTPExecutor transport (no injected dial/client), an
+// explicitly signed private lab target connects, while the same address
+// reached via an authorized hostname is blocked.
+func TestExecuteExplicitPrivateTargetRealTransport(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "lab-ok")
+	}))
+	defer srv.Close()
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	var port int
+	if _, err := fmt.Sscan(portStr, &port); err != nil {
+		t.Fatal(err)
+	}
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkScope := func(targets ...string) *edgev1.SignedScope {
+		sc := &edgev1.SignedScope{
+			ScopeId:           "scope-lab-1",
+			AuthorizedTargets: targets,
+			AllowedPorts:      []uint32{uint32(port)},
+			MaxRequestsPerSec: 25,
+			ExpiresAtUnix:     2000000000,
+			IssuerKeyId:       "human-key-1",
+			PolicyVersion:     "1",
+		}
+		if _, err := policy.SignScope(priv, sc); err != nil {
+			t.Fatal(err)
+		}
+		return sc
+	}
+	run := func(sc *edgev1.SignedScope, rawURL string) error {
+		state := &mockState{
+			scopes:  map[string]*edgev1.SignedScope{sc.GetScopeId(): sc},
+			revoked: map[string]bool{},
+			nowUTC:  1800000000,
+			healthy: true,
+		}
+		b := New(state)
+		e := NewHTTPExecutor(b, 2*time.Second)
+		intent := &edgev1.Intent{
+			IntentId:   "int-lab-1",
+			Capability: edgev1.Capability_CAP_RECON_HTTP,
+			Request:    &edgev1.Intent_Http{Http: &edgev1.HTTPRequest{Url: rawURL, Method: "GET"}},
+			Scope:      sc,
+		}
+		lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
+		if err != nil {
+			return err
+		}
+		resp, err := e.Execute(context.Background(), intent, lease)
+		if err != nil {
+			return err
+		}
+		defer DrainAndClose(resp)
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || string(body) != "lab-ok" {
+			return fmt.Errorf("status=%d body=%q", resp.StatusCode, body)
+		}
+		return nil
+	}
+	// Explicitly signed private (loopback) lab target: connects for real.
+	if err := run(mkScope("127.0.0.1"), srv.URL+"/health"); err != nil {
+		t.Fatalf("explicitly signed private target must connect via real transport: %v", err)
+	}
+	// Same address via authorized hostname resolving to it: blocked.
+	sc := mkScope("lab.example.test")
+	state := &mockState{scopes: map[string]*edgev1.SignedScope{sc.GetScopeId(): sc}, revoked: map[string]bool{}, nowUTC: 1800000000, healthy: true}
+	b := New(state)
+	e := NewHTTPExecutor(b, 2*time.Second)
+	e.resolve = func(_ context.Context, _ string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("127.0.0.1")}, nil
+	}
+	intent := &edgev1.Intent{
+		IntentId:   "int-lab-2",
+		Capability: edgev1.Capability_CAP_RECON_HTTP,
+		Request:    &edgev1.Intent_Http{Http: &edgev1.HTTPRequest{Url: fmt.Sprintf("http://lab.example.test:%d/health", port), Method: "GET"}},
+		Scope:      sc,
+	}
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Execute(context.Background(), intent, lease); err == nil {
+		t.Fatal("private address via authorized hostname must be blocked")
 	}
 }
