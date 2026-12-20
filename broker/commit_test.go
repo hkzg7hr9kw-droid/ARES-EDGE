@@ -104,3 +104,122 @@ func TestCommitExecutionExpiredAndCancelledFail(t *testing.T) {
 		t.Fatal("cancelled commit consumed the lease")
 	}
 }
+
+// Generation TOCTOU, generation-first ordering: CommitExecution is paused
+// deterministically before b.mu acquisition while the policy generation
+// advances G→G+1. On release, final validation inside the critical section
+// must see G+1, reject the stale lease, and leave it unconsumed.
+func TestCommitExecutionGenerationFirstRejectsStaleLease(t *testing.T) {
+	b, _, sc := newTestBroker(t, 100)
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AuthorizeExecution(lease, intent); err != nil {
+		t.Fatal(err)
+	}
+	gen := b.PolicyGeneration()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	b.commitBeforeLockHook = func() {
+		close(entered)
+		<-release
+	}
+	commitErr := make(chan error, 1)
+	go func() { commitErr <- b.CommitExecution(context.Background(), lease, intent) }()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("commit never reached pre-lock seam")
+	}
+	// Commit is paused before the lock, so the generation update proceeds.
+	b.SetPolicyGeneration(gen + 1)
+	close(release)
+
+	select {
+	case err := <-commitErr:
+		if err == nil {
+			t.Fatal("stale-generation commit succeeded after generation advanced")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("commit never returned after release")
+	}
+	if lease.state.lifecycle.Load() == leaseConsumed {
+		t.Fatal("stale-generation commit consumed the lease")
+	}
+	if got := b.PolicyGeneration(); got != gen+1 {
+		t.Fatalf("generation=%d, want %d", got, gen+1)
+	}
+	lease.Release()
+}
+
+// Generation TOCTOU, commit-first ordering: the seam signals from inside
+// the commit critical section (b.mu held, immediately before the CAS) and
+// blocks there. SetPolicyGeneration must not complete until the commit
+// returns; afterwards the lease is Consumed under G and generation is G+1
+// (commit linearized before the update).
+func TestCommitExecutionCommitFirstSerializesGenerationUpdate(t *testing.T) {
+	b, _, sc := newTestBroker(t, 100)
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen := b.PolicyGeneration()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	b.commitLockedHook = func() {
+		close(entered)
+		<-release
+	}
+	commitErr := make(chan error, 1)
+	go func() { commitErr <- b.CommitExecution(context.Background(), lease, intent) }()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("commit never entered critical section")
+	}
+	// b.mu is held by the commit: prove it directly (deterministic), which
+	// proves SetPolicyGeneration cannot complete in this window.
+	if b.mu.TryLock() {
+		b.mu.Unlock()
+		t.Fatal("b.mu not held inside commit critical section")
+	}
+	setDone := make(chan struct{})
+	go func() {
+		b.SetPolicyGeneration(gen + 1)
+		close(setDone)
+	}()
+	select {
+	case <-setDone:
+		t.Fatal("SetPolicyGeneration completed while commit held b.mu")
+	default:
+	}
+	close(release)
+
+	select {
+	case err := <-commitErr:
+		if err != nil {
+			t.Fatalf("commit-first CommitExecution: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("commit never returned after release")
+	}
+	select {
+	case <-setDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetPolicyGeneration never completed after commit returned")
+	}
+	if lease.state.lifecycle.Load() != leaseConsumed {
+		t.Fatalf("state=%d, want consumed (commit linearized before generation update)", lease.state.lifecycle.Load())
+	}
+	if got := b.PolicyGeneration(); got != gen+1 {
+		t.Fatalf("generation=%d, want %d", got, gen+1)
+	}
+	lease.Release()
+}

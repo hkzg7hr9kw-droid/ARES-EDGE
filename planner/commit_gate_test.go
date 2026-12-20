@@ -67,6 +67,17 @@ func TestCommitGateBlocksEmission(t *testing.T) {
 		assertNoFrame(t, d)
 	})
 
+	t.Run("stale policy generation between authorization and commit", func(t *testing.T) {
+		d, _, fixture := newDispatcher(t)
+		// Lease is minted and authorized under generation 0; advancing the
+		// generation before the commit gate must reject it with zero frames.
+		d.beforeEmit = func() { d.broker.SetPolicyGeneration(1) }
+		if _, err := d.Dispatch(context.Background(), fixture.intent, fixture.decision, time.Minute); err == nil {
+			t.Fatal("Dispatch succeeded under stale policy generation")
+		}
+		assertNoFrame(t, d)
+	})
+
 	t.Run("happy path emits exactly one frame", func(t *testing.T) {
 		d, _, fixture := newDispatcher(t)
 		d.decisions <- &edgev1.PipeDataFrame{Decision: &edgev1.PolicyDecision{Status: edgev1.DecisionStatus_DECISION_ALLOW}}

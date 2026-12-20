@@ -185,6 +185,15 @@ type Broker struct {
 	// TTL expiry or dispatch-context cancellation. It runs outside the
 	// broker lock and must be safe for concurrent use.
 	OnLeaseExpired func(lease *Lease)
+
+	// Test seams for deterministic commit/generation interleavings. Nil in
+	// production; set only by broker package tests before use.
+	// commitBeforeLockHook runs in CommitExecution after digest
+	// computation and before b.mu acquisition. commitLockedHook runs
+	// inside the commit critical section (b.mu held) immediately before
+	// the Active→Consumed CAS; it must never call broker methods.
+	commitBeforeLockHook func()
+	commitLockedHook     func()
 }
 
 // New creates a Broker reading dispatch state from provider. A nil provider
@@ -422,31 +431,48 @@ func (b *Broker) killLease(lease *Lease, reason string) {
 	}
 }
 
-// AuthorizeExecution is the pre-execution gate: it re-checks revocation,
-// health, lease kill/cancellation state, single use, and policy generation
-// under one lock immediately before any capability executes, and verifies
-// the presented intent is exactly the operation the lease was minted for
-// (canonical intent digest, signed-scope digest, capability, target,
-// method, and scope expiry/current-scope equality). A lease minted for one
-// intent cannot authorize a different or altered intent, even one retaining
-// the original intent_id. It does not consume the lease; authorization
-// alone never permits emission/execution — CommitExecution revalidates
-// and consumes atomically at the commit point.
-func (b *Broker) AuthorizeExecution(lease *Lease, intent *edgev1.Intent) error {
+// prepareAuthorization performs the pure, lock-free part of execution
+// authorization: nil checks and canonical digest computation over the
+// presented intent. It reads no broker state, so callers run it before
+// acquiring b.mu and keep the critical section short.
+func prepareAuthorization(lease *Lease, intent *edgev1.Intent) (intentDigest, scopeDigest [sha256.Size]byte, err error) {
 	if lease == nil || lease.state == nil {
-		return fmt.Errorf("%w: nil lease", ErrLeaseInvalid)
+		return intentDigest, scopeDigest, fmt.Errorf("%w: nil lease", ErrLeaseInvalid)
 	}
 	if intent == nil {
-		return fmt.Errorf("%w: nil intent presented for lease", ErrLeaseInvalid)
+		return intentDigest, scopeDigest, fmt.Errorf("%w: nil intent presented for lease", ErrLeaseInvalid)
 	}
-	intentDigest, err := IntentDigest(intent)
+	intentDigest, err = IntentDigest(intent)
 	if err != nil {
-		return err
+		return intentDigest, scopeDigest, err
 	}
-	scopeDigest, err := scopeDigestOf(intent.GetScope())
+	scopeDigest, err = scopeDigestOf(intent.GetScope())
 	if err != nil {
-		return fmt.Errorf("%w: lease is not bound to the presented intent (scope cannot be digested: %v)", ErrLeaseInvalid, err)
+		return intentDigest, scopeDigest, fmt.Errorf("%w: lease is not bound to the presented intent (scope cannot be digested: %v)", ErrLeaseInvalid, err)
 	}
+	return intentDigest, scopeDigest, nil
+}
+
+// authorizeLocked validates a lease for execution: binding digest/target/
+// capability/method/scope, lifecycle state, policy generation against the
+// current b.generation, provider health/revocation/current-scope/scope
+// expiry, and lease deadline.
+//
+// It REQUIRES b.mu held and must never acquire b.mu, call public broker
+// methods, or invoke callbacks (OnLeaseExpired included) — public wrappers
+// lock, this helper assumes the lock. Provider reads under b.mu preserve
+// the existing lock order b.mu → provider; the provider never calls back
+// into the broker, and the watchdog kill path is lock-free, so no lock
+// ordering inversion is introduced.
+//
+// Revocation boundary (explicit limitation): provider revocation state is
+// mutated outside b.mu (e.g. DispatchState.Revoke/Kill take the provider's
+// own lock), so the revocation read here is NOT linearized against the
+// commit CAS the way the policy generation is. A revocation landing after
+// this check but before emission does not retroactively un-commit a lease.
+// Whether revocation needs the same linearization is an integration-review
+// question; this code does not claim revocation atomicity.
+func (b *Broker) authorizeLocked(lease *Lease, intent *edgev1.Intent, intentDigest, scopeDigest [sha256.Size]byte) error {
 	target, method := operationTargetMethod(intent)
 	if subtle.ConstantTimeCompare(intentDigest[:], lease.state.intentDigest[:]) != 1 ||
 		subtle.ConstantTimeCompare(scopeDigest[:], lease.state.scopeDigest[:]) != 1 ||
@@ -465,8 +491,6 @@ func (b *Broker) AuthorizeExecution(lease *Lease, intent *edgev1.Intent) error {
 	default:
 		return fmt.Errorf("%w: lease released", ErrLeaseInvalid)
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	if lease.state.generation != b.generation {
 		return fmt.Errorf("%w: lease bound to policy generation %d, current is %d", ErrLeaseInvalid, lease.state.generation, b.generation)
 	}
@@ -492,33 +516,106 @@ func (b *Broker) AuthorizeExecution(lease *Lease, intent *edgev1.Intent) error {
 	return nil
 }
 
+// AuthorizeExecution is the pre-execution gate: it re-checks revocation,
+// health, lease kill/cancellation state, single use, and policy generation
+// under one lock immediately before any capability executes, and verifies
+// the presented intent is exactly the operation the lease was minted for
+// (canonical intent digest, signed-scope digest, capability, target,
+// method, and scope expiry/current-scope equality). A lease minted for one
+// intent cannot authorize a different or altered intent, even one retaining
+// the original intent_id. It does not consume the lease; authorization
+// alone never permits emission/execution — CommitExecution revalidates
+// and consumes atomically at the commit point.
+func (b *Broker) AuthorizeExecution(lease *Lease, intent *edgev1.Intent) error {
+	intentDigest, scopeDigest, err := prepareAuthorization(lease, intent)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.authorizeLocked(lease, intent, intentDigest, scopeDigest)
+}
+
+// expireLease synchronously transitions an active lease Active→Killed when
+// its deadline has passed, recording the kill reason via the atomic
+// pointer. It reports whether the lease is expired. Lock-free (single CAS,
+// arbitrating against the watchdog kill and the commit CAS) and callback-
+// free, so it is safe inside the commit critical section; OnLeaseExpired
+// is not fired here, matching Lease.Consume's synchronous-expiry path.
+func expireLease(lease *Lease) bool {
+	if lease.state.deadline.After(time.Now()) {
+		return false
+	}
+	if lease.state.transition(leaseKilled) {
+		reason := "lease deadline passed before consumption"
+		lease.state.killReason.Store(&reason)
+	}
+	return true
+}
+
 // CommitExecution is the atomic commit gate immediately before execution
-// or frame emission. It revalidates everything AuthorizeExecution checks
-// (lease binding digest, policy generation, revocation, health, current
-// scope, scope expiry, lease deadline) plus context cancellation, then
-// performs the single CAS Active→Consumed that is the commit point.
+// or frame emission. Final validation and consumption happen in ONE
+// critical section under b.mu, in order: authorizeLocked (binding digest,
+// policy generation validated against the current b.generation, lifecycle,
+// provider revocation/health/current scope/scope expiry), ctx.Err(),
+// synchronous deadline enforcement (expired ⇒ CAS Active→Killed, fail,
+// watchdog-independent), then CAS Active→Consumed as the linearization
+// point. SetPolicyGeneration takes b.mu, so exactly one ordering occurs:
+// a generation update published first makes authorizeLocked reject the
+// stale lease; a commit first consumes the lease under the old generation
+// before the update can proceed. There is no interleaving where validation
+// reads generation G and consumption lands after G+1 is published.
 // Callers must not execute or emit unless CommitExecution returns nil.
 //
+// The watchdog kill remains lock-free and arbitrates against the commit
+// CAS: a kill winning the terminal transition makes the commit CAS fail.
+//
 // Cancellation-versus-commit race semantics: cancellation (or kill,
-// revocation, expiry) observed before the CAS prevents commitment and no
-// execution may follow. Cancellation after a successful CAS does not
-// un-commit: the lease is Consumed (terminal), the caller may proceed to
-// emit/execute exactly once, and downstream waits observe ctx normally.
-// There is no retry under a committed lease; an emit/execute failure
-// after commitment leaves the lease Consumed, never resurrected.
+// expiry) observed before the CAS prevents commitment and no execution
+// may follow. Cancellation after a successful CAS does not un-commit: the
+// lease is Consumed (terminal), the caller may proceed to emit/execute
+// exactly once, and downstream waits observe ctx normally. There is no
+// retry under a committed lease; an emit/execute failure after commitment
+// leaves the lease Consumed, never resurrected.
+//
+// Revocation boundary (explicit limitation): as documented on
+// authorizeLocked, provider revocation is mutated outside b.mu and is NOT
+// linearized against this commit; only the policy generation (and the
+// lease lifecycle/deadline) is atomic with consumption. A revocation
+// landing after authorizeLocked reads provider state but before emission
+// does not un-commit. Closing that gap, if required, is an
+// integration-review decision, not claimed here.
 func (b *Broker) CommitExecution(ctx context.Context, lease *Lease, intent *edgev1.Intent) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("%w: execution context cancelled before commit: %v", ErrLeaseInvalid, ctx.Err())
 	}
-	if err := b.AuthorizeExecution(lease, intent); err != nil {
+	intentDigest, scopeDigest, err := prepareAuthorization(lease, intent)
+	if err != nil {
+		return err
+	}
+	if b.commitBeforeLockHook != nil {
+		b.commitBeforeLockHook()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.authorizeLocked(lease, intent, intentDigest, scopeDigest); err != nil {
+		// Deadline expiry caught by validation still kills the lease
+		// synchronously rather than leaving it Active for the watchdog.
+		expireLease(lease)
 		return err
 	}
 	if ctx.Err() != nil {
 		return fmt.Errorf("%w: execution context cancelled before commit: %v", ErrLeaseInvalid, ctx.Err())
 	}
-	if !lease.Consume() {
-		// Lost the terminal transition (watchdog kill, release, prior
-		// consumption) or the deadline passed synchronously in Consume.
+	if expireLease(lease) {
+		return fmt.Errorf("%w: lease deadline passed before commit", ErrLeaseInvalid)
+	}
+	if b.commitLockedHook != nil {
+		b.commitLockedHook()
+	}
+	if !lease.state.transition(leaseConsumed) {
+		// Lost the terminal transition to the lock-free watchdog kill, a
+		// release, or a prior consumption.
 		switch lease.state.lifecycle.Load() {
 		case leaseKilled:
 			return fmt.Errorf("%w: lease killed before commit: %s", ErrLeaseInvalid, lease.KillReason())
