@@ -11,6 +11,7 @@ import (
 	"ares/broker"
 	"ares/pipe"
 	edgev1 "ares/proto/ares/edge/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -63,6 +64,11 @@ type Dispatcher struct {
 	evidenceDegraded       bool
 	evidenceDegradedReason error
 	active                 *activeDispatch
+	// beforeEmit, when set, runs after lease authorization and before frame
+	// emission. Test-only seam (unexported, nil in production) used to prove
+	// caller mutation at the authorization-to-emission boundary cannot alter
+	// the emitted frame.
+	beforeEmit func()
 }
 
 // NewDispatcher builds a Dispatcher dialing serverAddr with real mTLS.
@@ -229,6 +235,17 @@ func (d *Dispatcher) emit(ctx context.Context, intent *edgev1.Intent, prior *edg
 // return-path PolicyDecision. Any denial or transport failure releases the
 // lease and fails closed.
 func (d *Dispatcher) Dispatch(ctx context.Context, intent *edgev1.Intent, prior *edgev1.PolicyDecision, ttl time.Duration) (*edgev1.PolicyDecision, error) {
+	// Snapshot first: every step below (active-dispatch tracking, broker
+	// lease gate, authorization, frame emission, evidence attribution) must
+	// act on the exact intent/decision authorized here. The caller's
+	// originals are never read again, so post-authorization mutation of
+	// them cannot change what is emitted or recorded.
+	if intent != nil {
+		intent = proto.Clone(intent).(*edgev1.Intent)
+	}
+	if prior != nil {
+		prior = proto.Clone(prior).(*edgev1.PolicyDecision)
+	}
 	d.setActiveDispatch(intent)
 	defer d.clearActiveDispatch()
 	lease, deny, err := d.broker.Dispatch(ctx, intent, prior, ttl)
@@ -244,6 +261,9 @@ func (d *Dispatcher) Dispatch(ctx context.Context, intent *edgev1.Intent, prior 
 			return nil, fmt.Errorf("planner: %w", rerr)
 		}
 		return nil, fmt.Errorf("planner: %w", err)
+	}
+	if d.beforeEmit != nil {
+		d.beforeEmit()
 	}
 	if err := d.emit(ctx, intent, prior); err != nil {
 		lease.Release()
