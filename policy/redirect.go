@@ -7,11 +7,13 @@ import (
 	"strings"
 )
 
-// SensitiveRedirectHeaders are credential-bearing headers stripped whenever
+// sensitiveRedirectHeaders are credential-bearing headers stripped whenever
+// a redirect changes origin. Unexported (R3): the stripping policy is a
+// security constant and must not be mutable by importing packages.
 // a redirect crosses origins. The signed scope authorizes destinations; it
 // never authorizes replaying credentials at a different origin. This is a
 // denylist (see PR #28 limitations); origin handling is the enforcement.
-var SensitiveRedirectHeaders = []string{
+var sensitiveRedirectHeaders = []string{
 	"Authorization",
 	"Cookie",
 	"Proxy-Authorization",
@@ -54,7 +56,7 @@ func CheckRedirectHop(next, prev *http.Request) error {
 		return fmt.Errorf("%w: https->http redirect downgrade rejected", ErrDestinationDenied)
 	}
 	if NormalizedOrigin(next.URL) != NormalizedOrigin(prev.URL) {
-		for _, h := range SensitiveRedirectHeaders {
+		for _, h := range sensitiveRedirectHeaders {
 			next.Header.Del(h)
 		}
 	}

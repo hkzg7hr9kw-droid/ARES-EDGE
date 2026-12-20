@@ -17,8 +17,11 @@ var ErrDestinationDenied = errors.New("policy: destination denied")
 
 // Destination classification policy (F1).
 //
-// Source of truth: IANA IPv4 Special-Purpose Address Registry and IPv6
-// Special-Purpose Address Registry, accessed 2026-12-20. Those registries
+// Source of truth: IANA IPv4 Special-Purpose Address Registry
+// (https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml)
+// and IANA IPv6 Special-Purpose Address Registry
+// (https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml),
+// accessed 2026-12-20. Those registries
 // distinguish Destination, Forwardable, and Globally Reachable properties;
 // not every special-purpose block is non-routable (for example
 // 192.0.0.9/32 and 192.0.0.10/32 are globally reachable exceptions inside

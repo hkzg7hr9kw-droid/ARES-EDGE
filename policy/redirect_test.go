@@ -50,7 +50,7 @@ func TestCheckRedirectHopMatrix(t *testing.T) {
 			if tc.wantErr {
 				return
 			}
-			for _, h := range SensitiveRedirectHeaders {
+			for _, h := range sensitiveRedirectHeaders {
 				got := next.Header.Get(h)
 				if tc.wantStrip && got != "" {
 					t.Errorf("header %s crossed origin: %q", h, got)
