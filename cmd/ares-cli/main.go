@@ -318,23 +318,32 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitDeny
 	}
 	if cap == edgev1.Capability_CAP_RECON_HTTP && len(ports) == 0 {
-		// The operator explicitly named the target URL; sign exactly its
-		// port (scheme default when implicit) rather than an empty
-		// allowed_ports that destination enforcement would deny. A profile
-		// or -ports value, when present, always wins.
-		if parsed, err := url.Parse(reqTarget); err == nil {
-			portStr := parsed.Port()
-			if portStr == "" {
-				if parsed.Scheme == "https" {
-					portStr = "443"
-				} else {
-					portStr = "80"
-				}
+		// F8: never silently sign a non-default URL port into the
+		// scope-global allowed_ports — that would authorize it for every
+		// target in the profile. The scheme-default port may be derived
+		// (and is disclosed below before signing); anything else requires
+		// an explicit -ports argument.
+		parsed, err := url.Parse(reqTarget)
+		if err != nil {
+			fmt.Fprintf(stderr, "ares-cli: -target: invalid URL %q\n", reqTarget)
+			return exitDeny
+		}
+		defaultPort := uint32(80)
+		if parsed.Scheme == "https" {
+			defaultPort = 443
+		}
+		if portStr := parsed.Port(); portStr != "" {
+			n, err := strconv.ParseUint(portStr, 10, 32)
+			if err != nil || n == 0 || n > 65535 {
+				fmt.Fprintf(stderr, "ares-cli: -target: invalid port %q in URL (must be 1..65535)\n", portStr)
+				return exitDeny
 			}
-			if n, err := strconv.ParseUint(portStr, 10, 32); err == nil && n > 0 {
-				ports = []uint32{uint32(n)}
+			if uint32(n) != defaultPort {
+				fmt.Fprintf(stderr, "ares-cli: target URL uses non-default port %d; pass -ports %d explicitly to authorize it (allowed_ports apply scope-wide to all targets)\n", n, n)
+				return exitDeny
 			}
 		}
+		ports = []uint32{defaultPort}
 	}
 	if cap == edgev1.Capability_CAP_RECON_PORTSCAN && len(ports) == 0 {
 		fmt.Fprintln(stderr, "ares-cli: -ports is required and must not be empty when -cap portscan is selected")
@@ -408,6 +417,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		IssuerKeyId:       issuerKeyID,
 		PolicyVersion:     policyVersion,
 	}
+	// Disclose the effective authorization being signed (F8): targets,
+	// exclusions, and scope-global allowed_ports, before signing.
+	fmt.Fprintf(stdout, "signing scope: authorized_targets=%v excluded_targets=%v allowed_ports=%v\n",
+		scope.GetAuthorizedTargets(), scope.GetExcludedTargets(), scope.GetAllowedPorts())
 	if _, err := policy.SignScope(priv, scope); err != nil {
 		fmt.Fprintf(stderr, "ares-cli: sign scope: %v\n", err)
 		return exitDeny

@@ -964,3 +964,48 @@ func TestDevHitlEphemeralCombinationsRejected(t *testing.T) {
 		t.Fatalf("expected combination error, got: %s", res.stderr)
 	}
 }
+
+// F8: a non-default URL port must never be silently signed scope-wide.
+func TestHTTPNonDefaultPortRequiresExplicitPorts(t *testing.T) {
+	profile := writeProfile(t, `{
+		"authorized_targets": ["example.com", "other.example.com"],
+		"allowed_capabilities": ["http"]
+	}`)
+	// Non-default port without -ports: rejected with actionable error,
+	// even though the profile has multiple targets it would widen to.
+	res := runCLI(t, append(validBaseArgs(t), "-cap", "http", "-target", "https://example.com:2375/version", "-config", profile)...)
+	if res.exitCode == 0 {
+		t.Fatalf("non-default URL port without -ports must be rejected, stdout=%s", res.stdout)
+	}
+	if !strings.Contains(res.stderr, "-ports 2375") {
+		t.Fatalf("error must tell operator to pass -ports 2375, got: %s", res.stderr)
+	}
+	if strings.Contains(res.stdout, "signing scope") {
+		t.Fatal("nothing may be signed when the port is not explicitly authorized")
+	}
+	// Explicit -ports authorizes it, and the effective signed scope
+	// (targets + scope-global ports) is disclosed in output.
+	res = runCLI(t, append(validBaseArgs(t), "-cap", "http", "-target", "https://example.com:2375/version", "-ports", "2375", "-config", profile)...)
+	if res.exitCode != 0 {
+		t.Fatalf("explicit -ports must allow, exit=%d stderr=%s", res.exitCode, res.stderr)
+	}
+	if !strings.Contains(res.stdout, "signing scope:") || !strings.Contains(res.stdout, "allowed_ports=[2375]") ||
+		!strings.Contains(res.stdout, "other.example.com") {
+		t.Fatalf("effective signed scope must be disclosed, got: %s", res.stdout)
+	}
+	// Default port (implicit or explicit) needs no -ports and is disclosed.
+	for _, target := range []string{"https://example.com/version", "https://example.com:443/version", "http://example.com/version"} {
+		res = runCLI(t, append(validBaseArgs(t), "-cap", "http", "-target", target, "-config", profile)...)
+		if res.exitCode != 0 {
+			t.Fatalf("default-port target %q must allow, exit=%d stderr=%s", target, res.exitCode, res.stderr)
+		}
+		if !strings.Contains(res.stdout, "signing scope:") {
+			t.Fatalf("signed scope must be disclosed for %q, got: %s", target, res.stdout)
+		}
+	}
+	// Out-of-range URL port is rejected, never signed.
+	res = runCLI(t, append(validBaseArgs(t), "-cap", "http", "-target", "https://example.com:99999/version", "-config", profile)...)
+	if res.exitCode == 0 || !strings.Contains(res.stderr, "invalid port") {
+		t.Fatalf("out-of-range URL port must be rejected, exit=%d stderr=%s", res.exitCode, res.stderr)
+	}
+}
