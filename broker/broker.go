@@ -141,8 +141,19 @@ func (l *Lease) KillReason() string {
 // Active→Consumed transition, exactly once across the lease and all copies
 // of it; a watchdog kill or release that wins the transition first makes
 // consumption fail. Single-use, fail-closed.
+//
+// Expiry is enforced synchronously here, not delegated to watchdog
+// scheduling: a lease whose deadline has passed transitions Active→Killed
+// and consumption fails even if the watchdog goroutine has not run yet.
 func (l *Lease) Consume() bool {
 	if l == nil || l.state == nil {
+		return false
+	}
+	if !l.state.deadline.After(time.Now()) {
+		if l.state.transition(leaseKilled) {
+			reason := "lease deadline passed before consumption"
+			l.state.killReason.Store(&reason)
+		}
 		return false
 	}
 	return l.state.transition(leaseConsumed)
@@ -416,8 +427,9 @@ func (b *Broker) killLease(lease *Lease, reason string) {
 // (canonical intent digest, signed-scope digest, capability, target,
 // method, and scope expiry/current-scope equality). A lease minted for one
 // intent cannot authorize a different or altered intent, even one retaining
-// the original intent_id. It does not consume the lease; the executor
-// consumes it via Lease.Consume only after every other validation passes.
+// the original intent_id. It does not consume the lease; authorization
+// alone never permits emission/execution — CommitExecution revalidates
+// and consumes atomically at the commit point.
 func (b *Broker) AuthorizeExecution(lease *Lease, intent *edgev1.Intent) error {
 	if lease == nil || lease.state == nil {
 		return fmt.Errorf("%w: nil lease", ErrLeaseInvalid)
@@ -474,6 +486,45 @@ func (b *Broker) AuthorizeExecution(lease *Lease, intent *edgev1.Intent) error {
 	}
 	if !lease.state.deadline.After(time.Now()) {
 		return fmt.Errorf("%w: lease deadline passed", ErrLeaseInvalid)
+	}
+	return nil
+}
+
+// CommitExecution is the atomic commit gate immediately before execution
+// or frame emission. It revalidates everything AuthorizeExecution checks
+// (lease binding digest, policy generation, revocation, health, current
+// scope, scope expiry, lease deadline) plus context cancellation, then
+// performs the single CAS Active→Consumed that is the commit point.
+// Callers must not execute or emit unless CommitExecution returns nil.
+//
+// Cancellation-versus-commit race semantics: cancellation (or kill,
+// revocation, expiry) observed before the CAS prevents commitment and no
+// execution may follow. Cancellation after a successful CAS does not
+// un-commit: the lease is Consumed (terminal), the caller may proceed to
+// emit/execute exactly once, and downstream waits observe ctx normally.
+// There is no retry under a committed lease; an emit/execute failure
+// after commitment leaves the lease Consumed, never resurrected.
+func (b *Broker) CommitExecution(ctx context.Context, lease *Lease, intent *edgev1.Intent) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w: execution context cancelled before commit: %v", ErrLeaseInvalid, ctx.Err())
+	}
+	if err := b.AuthorizeExecution(lease, intent); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w: execution context cancelled before commit: %v", ErrLeaseInvalid, ctx.Err())
+	}
+	if !lease.Consume() {
+		// Lost the terminal transition (watchdog kill, release, prior
+		// consumption) or the deadline passed synchronously in Consume.
+		switch lease.state.lifecycle.Load() {
+		case leaseKilled:
+			return fmt.Errorf("%w: lease killed before commit: %s", ErrLeaseInvalid, lease.KillReason())
+		case leaseConsumed:
+			return fmt.Errorf("%w: lease already consumed", ErrLeaseInvalid)
+		default:
+			return fmt.Errorf("%w: lease released before commit", ErrLeaseInvalid)
+		}
 	}
 	return nil
 }

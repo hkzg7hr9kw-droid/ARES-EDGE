@@ -64,10 +64,11 @@ type Dispatcher struct {
 	evidenceDegraded       bool
 	evidenceDegradedReason error
 	active                 *activeDispatch
-	// beforeEmit, when set, runs after lease authorization and before frame
-	// emission. Test-only seam (unexported, nil in production) used to prove
-	// caller mutation at the authorization-to-emission boundary cannot alter
-	// the emitted frame.
+	// beforeEmit, when set, runs after lease authorization and before the
+	// atomic commit gate and frame emission. Test-only seam (unexported,
+	// nil in production) used to prove caller mutation, kill, expiry, and
+	// cancellation at the authorization-to-emission boundary cannot alter
+	// or produce the emitted frame.
 	beforeEmit func()
 }
 
@@ -230,10 +231,11 @@ func (d *Dispatcher) emit(ctx context.Context, intent *edgev1.Intent, prior *edg
 	}
 }
 
-// Dispatch runs the broker lease gate and, only under a live single-use
-// lease, emits the intent frame to the Edge, then waits for the
-// return-path PolicyDecision. Any denial or transport failure releases the
-// lease and fails closed.
+// Dispatch runs the broker lease gate and emits the intent frame to the
+// Edge only after the broker's atomic commit gate consumes the single-use
+// lease, then waits for the return-path PolicyDecision. Any denial or
+// transport failure fails closed; a lease committed before an emit failure
+// stays consumed.
 func (d *Dispatcher) Dispatch(ctx context.Context, intent *edgev1.Intent, prior *edgev1.PolicyDecision, ttl time.Duration) (*edgev1.PolicyDecision, error) {
 	// Snapshot first: every step below (active-dispatch tracking, broker
 	// lease gate, authorization, frame emission, evidence attribution) must
@@ -265,7 +267,21 @@ func (d *Dispatcher) Dispatch(ctx context.Context, intent *edgev1.Intent, prior 
 	if d.beforeEmit != nil {
 		d.beforeEmit()
 	}
+	// Atomic commit gate: revalidate (binding, generation, revocation,
+	// deadline, cancellation) and consume the lease as the single commit
+	// point. A watchdog kill, expiry, or cancellation landing after
+	// AuthorizeExecution but before this CAS prevents emission entirely;
+	// authorization alone never emits.
+	if err := d.broker.CommitExecution(ctx, lease, intent); err != nil {
+		lease.Release() // stops watchdog; terminal lifecycle unchanged
+		if rerr := d.recordDispatchOutcome(ctx, intent, "commit_failed", nil, ttl); rerr != nil {
+			return nil, fmt.Errorf("planner: %w", rerr)
+		}
+		return nil, fmt.Errorf("planner: lease commit failed, frame not emitted: %w", err)
+	}
 	if err := d.emit(ctx, intent, prior); err != nil {
+		// Lease is already Consumed (terminal): no retry, no resurrection.
+		// Release only stops watchdog enforcement.
 		lease.Release()
 		if rerr := d.recordDispatchOutcome(ctx, intent, "emit_failed", nil, ttl); rerr != nil {
 			return nil, fmt.Errorf("planner: %w", rerr)
