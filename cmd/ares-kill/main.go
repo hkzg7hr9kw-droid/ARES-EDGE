@@ -10,6 +10,7 @@
 package main
 
 import (
+	"ares/opcmd"
 	"bufio"
 	"context"
 	"encoding/json"
@@ -153,7 +154,7 @@ func execute(cfg *killConfig, stdout, stderr io.Writer) error {
 	}
 
 	now := time.Now().UTC()
-	envelope, err := encodeSignedKill(cfg.killKeyID, priv, cfg.target, cfg.reason, now, cfg.ttl)
+	envelope, err := opcmd.EncodeSignedKill(cfg.killKeyID, priv, cfg.target, cfg.reason, now, cfg.ttl)
 	if err != nil {
 		return err
 	}

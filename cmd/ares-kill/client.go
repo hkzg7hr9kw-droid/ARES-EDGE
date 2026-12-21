@@ -6,9 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
-	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -22,66 +19,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
-
-// killDomain must stay byte-identical to edge.KillEnvelopeDomain.
-const killDomain = "ares-acc:kill:v1:"
-
-// killEnvelope and signedKillEnvelope are byte-identical mirrors of the
-// edge package verifier structs (edge.KillEnvelopeDomain contract): the
-// signature covers the exact marshaled payload bytes.
-type killEnvelope struct {
-	Type          string `json:"type"`
-	KeyID         string `json:"key_id"`
-	Target        string `json:"target"`
-	Reason        string `json:"reason"`
-	IssuedAtUnix  int64  `json:"issued_at_unix"`
-	ExpiresAtUnix int64  `json:"expires_at_unix"`
-	Nonce         string `json:"nonce"`
-}
-
-type signedKillEnvelope struct {
-	Payload   killEnvelope `json:"payload"`
-	Signature []byte       `json:"signature"`
-}
-
-// encodeSignedKill builds the Detail-carried envelope: domain prefix +
-// base64(payload JSON) + base64(signature over that JSON).
-func encodeSignedKill(keyID string, priv ed25519.PrivateKey, target, reason string, now time.Time, ttl time.Duration) (string, error) {
-	if keyID == "" {
-		return "", errors.New("kill key ID must not be empty")
-	}
-	if len(priv) != ed25519.PrivateKeySize {
-		return "", errors.New("invalid ed25519 kill signing key")
-	}
-	if strings.TrimSpace(target) == "" || strings.TrimSpace(reason) == "" {
-		return "", errors.New("kill target and reason must not be empty")
-	}
-	if ttl <= 0 || ttl > 2*time.Minute {
-		return "", errors.New("kill ttl must be > 0 and at most 2m")
-	}
-	nonce := make([]byte, 16)
-	if _, err := rand.Read(nonce); err != nil {
-		return "", fmt.Errorf("generate kill nonce: %w", err)
-	}
-	payload := killEnvelope{
-		Type:          killDomain,
-		KeyID:         keyID,
-		Target:        target,
-		Reason:        reason,
-		IssuedAtUnix:  now.UTC().Unix(),
-		ExpiresAtUnix: now.UTC().Add(ttl).Unix(),
-		Nonce:         hex.EncodeToString(nonce),
-	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("marshal kill payload: %w", err)
-	}
-	wire, err := json.Marshal(signedKillEnvelope{Payload: payload, Signature: ed25519.Sign(priv, raw)})
-	if err != nil {
-		return "", fmt.Errorf("marshal signed kill envelope: %w", err)
-	}
-	return killDomain + base64.StdEncoding.EncodeToString(wire), nil
-}
 
 // emergencyKillWithEnvelope mirrors edge's expectation: KILL_HUMAN, the
 // envelope in Detail, operator attribution in ScopeId.

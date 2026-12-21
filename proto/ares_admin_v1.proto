@@ -1,0 +1,74 @@
+// ARES-EDGE G1 admin protocol (additive; frozen pipe schema untouched).
+// Field numbers/names are as specified in G1 design v8 section 5.1.
+syntax = "proto3";
+
+package ares.admin.v1;
+
+option go_package = "ares/proto/ares/admin/v1;adminv1";
+
+service PlannerAdmin {
+  rpc RevokeScope(SignedRevocation) returns (RevocationAck);
+  rpc GetAuthorityState(AuthorityStateRequest) returns (AuthorityState);
+}
+
+message SignedRevocation {
+  bytes command = 1;    // exact signed bytes: deterministic encoding of RevocationCommand
+  bytes signature = 2;  // Ed25519, exactly 64 bytes, over
+                        // "ares-edge:revoke:v1:" || command
+}
+
+message RevocationCommand {
+  string protocol = 1;            // exactly "ares-edge:revoke:v1"
+  Action action = 2;              // REVOKE_SCOPE only in G1
+  string scope_id = 3;            // required, 1..128 bytes
+  string target_planner_id = 4;   // required, 1..128 bytes
+  string target_instance_id = 5;  // required, 1..128 bytes
+  string key_id = 6;              // required, 1..64 bytes, must be pinned
+  int64 issued_at_unix = 7;       // > 0
+  int64 expires_at_unix = 8;      // > issued, TTL <= 120s
+  uint64 authority_sequence = 9;  // == high_water + 1 exactly;
+                                  // sentinel MaxUint64 only in the
+                                  // operator-exhausted state
+  bytes nonce = 10;               // 16..32 random bytes
+  string reason = 11;             // required, 1..512 bytes, audited
+
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    REVOKE_SCOPE = 1;
+  }
+}
+
+message RevocationAck {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    ACCEPTED = 1;
+    REJECTED = 2;
+    DEGRADED = 3;
+    SEQUENCE_EXHAUSTED = 4;            // operator sequence
+    EVIDENCE_SEQUENCE_EXHAUSTED = 5;   // evidence LinearSeq
+    APPLIED_POST_SHUTDOWN = 6;         // clean shutdown
+    APPLIED_NOT_RECORDED = 7;          // after snapshot freeze
+  }
+  Status status = 1;
+  string reason = 2;
+  uint64 authority_sequence = 3; // accepted sequence, or current high-water on reject
+  string planner_instance_id = 4;
+  bool scope_revoked = 5;        // resulting state, always truthful
+  bool evidence_degraded = 6;    // degraded latch, always truthful
+  bool in_chain = 7;             // this mutation's record appended in-chain
+  bool recorded_in_termination_report = 8; // ring/emergency-slot record exists
+  bool evidence_seq_exhausted = 9;         // latch state at ack time
+  bool operator_seq_exhausted = 10;        // latch state at ack time
+  bool admission_closed = 11;              // shutdown admission state
+}
+
+message AuthorityStateRequest {}
+
+message AuthorityState {
+  string planner_id = 1;
+  string planner_instance_id = 2;
+  string registered_scope_id = 3;
+  uint64 sequence_high_water = 4;
+  bool scope_revoked = 5;
+  bool evidence_degraded = 6;
+}

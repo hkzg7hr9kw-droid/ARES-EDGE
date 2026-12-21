@@ -139,13 +139,13 @@ func TestVerifySignedKillRejectsReplayedNonce(t *testing.T) {
 func TestNonceCacheExpires(t *testing.T) {
 	cache := newNonceCache()
 	now := time.Now().UTC()
-	if err := cache.claim("n1", now, time.Second); err != nil {
+	if err := cache.Claim("n1", now, time.Second); err != nil {
 		t.Fatalf("first claim: %v", err)
 	}
-	if err := cache.claim("n1", now, time.Second); err == nil {
+	if err := cache.Claim("n1", now, time.Second); err == nil {
 		t.Fatal("immediate replay must fail")
 	}
-	if err := cache.claim("n1", now.Add(2*time.Second), time.Second); err != nil {
+	if err := cache.Claim("n1", now.Add(2*time.Second), time.Second); err != nil {
 		t.Fatalf("nonce must be claimable again after expiry: %v", err)
 	}
 }
