@@ -37,13 +37,8 @@ func pinningScope(t *testing.T, port int, targets ...string) *edgev1.SignedScope
 
 func pinningRun(t *testing.T, sc *edgev1.SignedScope, rawURL string, resolve func(ctx context.Context, host string) ([]net.IP, error)) error {
 	t.Helper()
-	state := &mockState{
-		scopes:  map[string]*edgev1.SignedScope{sc.GetScopeId(): sc},
-		revoked: map[string]bool{},
-		nowUTC:  1800000000,
-		healthy: true,
-	}
-	b := New(state)
+	state := newMockState(t, sc)
+	b := New(state.auth)
 	e := mustHTTPExecutor(t, b, 2*time.Second, testKeyRing())
 	if resolve != nil {
 		e.resolve = resolve

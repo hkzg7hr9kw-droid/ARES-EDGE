@@ -163,7 +163,10 @@ func TestScopeRotationBeforeEmissionDenied(t *testing.T) {
 		t.Fatal("proto.Clone scope")
 	}
 	amended.MaxRequestsPerSec = amended.GetMaxRequestsPerSec() + 1
-	state.Rotate(amended)
+	func() {
+		ticket, _ := state.Authority().Rotate(amended)
+		_ = state.Authority().DeliverAndWait(ticket, []byte("rotate"))
+	}()
 
 	_, err := env.dispatcher.Dispatch(context.Background(), fixture.intent, fixture.decision, 5*time.Second)
 	if err == nil {

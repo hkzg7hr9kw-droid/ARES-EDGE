@@ -118,12 +118,15 @@ func newDispatcherWithClient(cfg Config, state *DispatchState, client *pipe.Tran
 	}
 	client.OnControl = func(frame *edgev1.PipeControlFrame) {
 		if kill := frame.GetKill(); kill != nil {
-			state.Kill(kill.GetDetail())
+			if auth := state.Authority(); auth != nil {
+				ticket, _ := auth.Kill(kill.GetDetail())
+				_ = auth.DeliverAndWait(ticket, []byte("kill-received"))
+			}
 			d.recordEmergencyKill(kill)
 		}
 	}
 	d.client = client
-	d.broker = broker.New(state)
+	d.broker = broker.New(state.Authority())
 	return d
 }
 

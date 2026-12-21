@@ -21,20 +21,21 @@ import (
 // F7: copies share consumption state; Release cannot resurrect.
 func TestLeaseCopySharesConsumptionState(t *testing.T) {
 	b, _, sc := newTestBroker(t, 25)
-	lease, _, err := b.Dispatch(context.Background(), httpIntent(sc), allowDecision(), time.Minute)
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cp := *lease // copy shares internal state by pointer
-	if !cp.Consume() {
+	if !tryConsume(b, &cp, intent) {
 		t.Fatal("first consume (via copy) must succeed")
 	}
-	if lease.Consume() {
+	if tryConsume(b, lease, intent) {
 		t.Fatal("original must not consume after copy consumed")
 	}
 	lease.Release()
 	cp.Release()
-	if lease.Consume() || cp.Consume() {
+	if tryConsume(b, lease, intent) || tryConsume(b, &cp, intent) {
 		t.Fatal("Release must not resurrect a consumed lease")
 	}
 	if err := b.AuthorizeExecution(&cp, httpIntent(sc)); err == nil {
@@ -50,7 +51,8 @@ func TestLeaseCopySharesConsumptionState(t *testing.T) {
 // F7: concurrent consumption across copies is atomic (exactly one wins).
 func TestLeaseConcurrentCopiesConsumeOnce(t *testing.T) {
 	b, _, sc := newTestBroker(t, 25)
-	lease, _, err := b.Dispatch(context.Background(), httpIntent(sc), allowDecision(), time.Minute)
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +67,7 @@ func TestLeaseConcurrentCopiesConsumeOnce(t *testing.T) {
 				c := *lease
 				l = &c
 			}
-			if l.Consume() {
+			if tryConsume(b, l, intent) {
 				wins.Add(1)
 			}
 		}(i)
@@ -80,7 +82,8 @@ func TestLeaseConcurrentCopiesConsumeOnce(t *testing.T) {
 // (unexported — enforced at compile time).
 func TestLeaseExpiryKillsCopies(t *testing.T) {
 	b, _, sc := newTestBroker(t, 25)
-	lease, _, err := b.Dispatch(context.Background(), httpIntent(sc), allowDecision(), 30*time.Millisecond)
+	intent := httpIntent(sc)
+	lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), 30*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,11 +95,11 @@ func TestLeaseExpiryKillsCopies(t *testing.T) {
 	if lease.KillReason() == "" {
 		t.Fatal("watchdog must kill expired lease")
 	}
-	if lease.Consume() || cp.Consume() {
+	if tryConsume(b, lease, intent) || tryConsume(b, &cp, intent) {
 		t.Fatal("expired/killed lease and its copy must not consume")
 	}
 	cp.Release()
-	if cp.Consume() {
+	if tryConsume(b, &cp, intent) {
 		t.Fatal("Release must not resurrect a killed lease")
 	}
 }
@@ -117,9 +120,8 @@ func remediationSetup(t *testing.T, handler http.HandlerFunc) (*Broker, *mockSta
 	if _, err := policy.SignScope(testPriv, sc); err != nil {
 		t.Fatal(err)
 	}
-	state := &mockState{scopes: map[string]*edgev1.SignedScope{sc.GetScopeId(): sc},
-		revoked: map[string]bool{}, nowUTC: 1800000000, healthy: true}
-	return New(state), state, sc, srv.URL
+	state := newMockState(t, sc)
+	return New(state.auth), state, sc, srv.URL
 }
 
 func remediationIntent(sc *edgev1.SignedScope, rawURL string) *edgev1.Intent {
@@ -213,7 +215,7 @@ func TestExecuteScopeVerifierGuard(t *testing.T) {
 	// passes — signature verification at admission must still reject.
 	tampered := remediationIntent(sc, base+"/x")
 	sc.AuthorizedTargets = append(sc.AuthorizedTargets, "10.0.0.1")
-	state.scopes[sc.GetScopeId()] = sc
+	state.rotate(sc)
 	if err := run(mustHTTPExecutor(t, b, time.Second, testKeyRing()), tampered); err == nil ||
 		!strings.Contains(err.Error(), "scope verification failed") {
 		t.Fatalf("tampered scope must fail signature verification, got %v", err)
@@ -228,7 +230,7 @@ func TestExecuteScopeVerifierGuard(t *testing.T) {
 	// Invalid signature bytes fail closed.
 	badSig := remediationIntent(sc, base+"/x")
 	badSig.Scope.Signature = make([]byte, ed25519.SignatureSize)
-	state.scopes[sc.GetScopeId()] = badSig.Scope
+	state.rotate(badSig.Scope)
 	if err := run(mustHTTPExecutor(t, b, time.Second, testKeyRing()), badSig); err == nil ||
 		!strings.Contains(err.Error(), "scope verification failed") {
 		t.Fatalf("invalid signature must fail closed, got %v", err)

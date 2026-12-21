@@ -15,7 +15,8 @@ func TestLeaseKillVsConsumeExactlyOneWinner(t *testing.T) {
 	var consumeWins, killWins atomic.Int64
 	for i := 0; i < iterations; i++ {
 		b, _, sc := newTestBroker(t, 100000)
-		lease, _, err := b.Dispatch(context.Background(), httpIntent(sc), allowDecision(), time.Minute)
+		intent := httpIntent(sc)
+		lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -26,17 +27,17 @@ func TestLeaseKillVsConsumeExactlyOneWinner(t *testing.T) {
 		var wg sync.WaitGroup
 		var consumed bool
 		wg.Add(2)
-		go func() { defer wg.Done(); <-start; consumed = cp.Consume() }()
+		go func() { defer wg.Done(); <-start; consumed = tryConsume(b, &cp, intent) }()
 		go func() { defer wg.Done(); <-start; b.killLease(lease, "race kill") }()
 		close(start)
 		wg.Wait()
 
-		state := lease.state.lifecycle.Load()
+		state := lifecycleOf(lease)
 		switch {
 		case consumed:
 			consumeWins.Add(1)
 			if state != leaseConsumed {
-				t.Fatalf("iter %d: consume won but state=%d", i, state)
+				t.Fatalf("iter %d: consume won but state=%s", i, state)
 			}
 			if expired.Load() != 0 {
 				t.Fatalf("iter %d: OnLeaseExpired fired after consume won", i)
@@ -44,7 +45,7 @@ func TestLeaseKillVsConsumeExactlyOneWinner(t *testing.T) {
 		default:
 			killWins.Add(1)
 			if state != leaseKilled {
-				t.Fatalf("iter %d: kill won but state=%d consumed=%v", i, state, consumed)
+				t.Fatalf("iter %d: kill won but state=%s consumed=%v", i, state, consumed)
 			}
 			if expired.Load() != 1 {
 				t.Fatalf("iter %d: OnLeaseExpired=%d, want 1", i, expired.Load())
@@ -54,7 +55,7 @@ func TestLeaseKillVsConsumeExactlyOneWinner(t *testing.T) {
 		lease.Release()
 		cp.Release()
 		b.killLease(lease, "second kill")
-		if lease.Consume() || cp.Consume() {
+		if tryConsume(b, lease, intent) || tryConsume(b, &cp, intent) {
 			t.Fatalf("iter %d: terminal lease resurrected", i)
 		}
 		if err := b.AuthorizeExecution(lease, httpIntent(sc)); err == nil {
@@ -69,16 +70,17 @@ func TestLeaseKillVsConsumeExactlyOneWinner(t *testing.T) {
 func TestLeaseTerminalTransitionsAreFinal(t *testing.T) {
 	t.Run("release then everything fails", func(t *testing.T) {
 		b, _, sc := newTestBroker(t, 25)
-		lease, _, err := b.Dispatch(context.Background(), httpIntent(sc), allowDecision(), time.Minute)
+		intent := httpIntent(sc)
+		lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
 		lease.Release()
-		if lease.state.lifecycle.Load() != leaseReleased {
+		if lifecycleOf(lease) != leaseReleased {
 			t.Fatal("release must win Active→Released")
 		}
 		b.killLease(lease, "after release")
-		if lease.Consume() {
+		if tryConsume(b, lease, intent) {
 			t.Fatal("released lease consumed")
 		}
 		if lease.KillReason() != "" {
@@ -92,11 +94,12 @@ func TestLeaseTerminalTransitionsAreFinal(t *testing.T) {
 		b, _, sc := newTestBroker(t, 25)
 		var expired atomic.Int64
 		b.OnLeaseExpired = func(l *Lease) { expired.Add(1) }
-		lease, _, err := b.Dispatch(context.Background(), httpIntent(sc), allowDecision(), time.Minute)
+		intent := httpIntent(sc)
+		lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !lease.Consume() {
+		if !tryConsume(b, lease, intent) {
 			t.Fatal("first consume must win")
 		}
 		b.killLease(lease, "after consume")
@@ -104,19 +107,20 @@ func TestLeaseTerminalTransitionsAreFinal(t *testing.T) {
 		if expired.Load() != 0 || lease.KillReason() != "" {
 			t.Fatal("kill after consume must be a no-op")
 		}
-		if lease.Consume() {
+		if tryConsume(b, lease, intent) {
 			t.Fatal("consumed lease consumed again")
 		}
 	})
 	t.Run("kill then consume/release cannot resurrect", func(t *testing.T) {
 		b, _, sc := newTestBroker(t, 25)
-		lease, _, err := b.Dispatch(context.Background(), httpIntent(sc), allowDecision(), time.Minute)
+		intent := httpIntent(sc)
+		lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
 		b.killLease(lease, "explicit kill")
 		lease.Release()
-		if lease.Consume() {
+		if tryConsume(b, lease, intent) {
 			t.Fatal("killed lease consumed")
 		}
 		if err := b.AuthorizeExecution(lease, httpIntent(sc)); err == nil {
@@ -125,46 +129,49 @@ func TestLeaseTerminalTransitionsAreFinal(t *testing.T) {
 	})
 	t.Run("expiration kills and stays terminal", func(t *testing.T) {
 		b, _, sc := newTestBroker(t, 25)
-		lease, _, err := b.Dispatch(context.Background(), httpIntent(sc), allowDecision(), 20*time.Millisecond)
+		intent := httpIntent(sc)
+		lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), 20*time.Millisecond)
 		if err != nil {
 			t.Fatal(err)
 		}
 		deadline := time.Now().Add(2 * time.Second)
-		for lease.state.lifecycle.Load() == leaseActive && time.Now().Before(deadline) {
+		for lifecycleOf(lease) == leaseActive && time.Now().Before(deadline) {
 			time.Sleep(2 * time.Millisecond)
 		}
-		if lease.state.lifecycle.Load() != leaseKilled {
+		if lifecycleOf(lease) != leaseKilled {
 			t.Fatal("expired lease must be killed by watchdog")
 		}
 		lease.Release()
-		if lease.Consume() {
+		if tryConsume(b, lease, intent) {
 			t.Fatal("expired lease consumed after release")
 		}
 	})
 	t.Run("context cancellation kills and stays terminal", func(t *testing.T) {
 		b, _, sc := newTestBroker(t, 25)
 		ctx, cancel := context.WithCancel(context.Background())
-		lease, _, err := b.Dispatch(ctx, httpIntent(sc), allowDecision(), time.Minute)
+		intent := httpIntent(sc)
+		lease, _, err := b.Dispatch(ctx, intent, allowDecision(), time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
 		cancel()
 		deadline := time.Now().Add(2 * time.Second)
-		for lease.state.lifecycle.Load() == leaseActive && time.Now().Before(deadline) {
+		for lifecycleOf(lease) == leaseActive && time.Now().Before(deadline) {
 			time.Sleep(2 * time.Millisecond)
 		}
-		if lease.state.lifecycle.Load() != leaseKilled {
+		if lifecycleOf(lease) != leaseKilled {
 			t.Fatal("cancelled lease must be killed by watchdog")
 		}
 		lease.Release()
-		if lease.Consume() {
+		if tryConsume(b, lease, intent) {
 			t.Fatal("cancelled lease consumed after release")
 		}
 	})
 	t.Run("release races consume and kill: one winner", func(t *testing.T) {
 		for i := 0; i < 200; i++ {
 			b, _, sc := newTestBroker(t, 100000)
-			lease, _, err := b.Dispatch(context.Background(), httpIntent(sc), allowDecision(), time.Minute)
+			intent := httpIntent(sc)
+			lease, _, err := b.Dispatch(context.Background(), intent, allowDecision(), time.Minute)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -172,19 +179,19 @@ func TestLeaseTerminalTransitionsAreFinal(t *testing.T) {
 			var wg sync.WaitGroup
 			var consumed atomic.Bool
 			wg.Add(3)
-			go func() { defer wg.Done(); <-start; consumed.Store(lease.Consume()) }()
+			go func() { defer wg.Done(); <-start; consumed.Store(tryConsume(b, lease, intent)) }()
 			go func() { defer wg.Done(); <-start; b.killLease(lease, "race") }()
 			go func() { defer wg.Done(); <-start; lease.Release() }()
 			close(start)
 			wg.Wait()
-			state := lease.state.lifecycle.Load()
+			state := lifecycleOf(lease)
 			if consumed.Load() && state != leaseConsumed {
-				t.Fatalf("iter %d: consume reported win, state=%d", i, state)
+				t.Fatalf("iter %d: consume reported win, state=%s", i, state)
 			}
 			if state == leaseActive {
 				t.Fatalf("iter %d: no terminal transition won", i)
 			}
-			if lease.Consume() {
+			if tryConsume(b, lease, intent) {
 				t.Fatalf("iter %d: terminal lease resurrected", i)
 			}
 		}

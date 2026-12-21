@@ -43,7 +43,7 @@ func TestDispatchSnapshotSurvivesCallerMutationAtEmitBoundary(t *testing.T) {
 	recorder := &capturingRecorder{}
 	d := &Dispatcher{
 		state:     state,
-		broker:    broker.New(state),
+		broker:    broker.New(state.Authority()),
 		recorder:  recorder,
 		session:   pipe.NewClientSession(0),
 		outbound:  make(chan *edgev1.PipeDataFrame, 1),

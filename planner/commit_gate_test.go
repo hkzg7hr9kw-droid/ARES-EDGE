@@ -20,7 +20,7 @@ func TestCommitGateBlocksEmission(t *testing.T) {
 		state := NewDispatchState(fixture.scope, allowCaps(), map[edgev1.Capability]bool{}, nil)
 		d := &Dispatcher{
 			state:     state,
-			broker:    broker.New(state),
+			broker:    broker.New(state.Authority()),
 			recorder:  &capturingRecorder{},
 			session:   pipe.NewClientSession(0),
 			outbound:  make(chan *edgev1.PipeDataFrame, 4),
@@ -41,7 +41,12 @@ func TestCommitGateBlocksEmission(t *testing.T) {
 
 	t.Run("emergency kill between authorization and commit", func(t *testing.T) {
 		d, state, fixture := newDispatcher(t)
-		d.beforeEmit = func() { state.Kill("test kill") }
+		d.beforeEmit = func() {
+			func() {
+				ticket, _ := state.Authority().Kill("test kill")
+				_ = state.Authority().DeliverAndWait(ticket, []byte("kill"))
+			}()
+		}
 		if _, err := d.Dispatch(context.Background(), fixture.intent, fixture.decision, time.Minute); err == nil {
 			t.Fatal("Dispatch succeeded after kill")
 		}
