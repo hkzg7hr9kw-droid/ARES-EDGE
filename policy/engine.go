@@ -2,7 +2,8 @@ package policy
 
 import (
 	"fmt"
-	"net/url"
+	"net"
+	"net/netip"
 	"strings"
 
 	edgev1 "ares/proto/ares/edge/v1"
@@ -121,15 +122,15 @@ func validateTypedRequestAndScope(intent *edgev1.Intent, sc *edgev1.SignedScope)
 
 	case edgev1.Capability_CAP_RECON_HTTP:
 		req := intent.GetHttp()
-		if req == nil || strings.TrimSpace(req.GetMethod()) == "" {
+		if req == nil {
 			return "invalid HTTPRequest payload", false
 		}
-		parsed, err := url.Parse(req.GetUrl())
-		if err != nil || parsed.Hostname() == "" {
-			return fmt.Sprintf("invalid HTTP target URL %q", req.GetUrl()), false
+		method := strings.ToUpper(strings.TrimSpace(req.GetMethod()))
+		if method != "" && method != "GET" && method != "HEAD" {
+			return fmt.Sprintf("HTTP method %q not in {GET, HEAD}", req.GetMethod()), false
 		}
-		if !targetAuthorized(parsed.Hostname(), sc) {
-			return fmt.Sprintf("HTTP host %q out of scope or excluded", parsed.Hostname()), false
+		if err := ValidateHTTPDestination(req.GetUrl(), sc); err != nil {
+			return err.Error(), false
 		}
 		return "", true
 
@@ -157,21 +158,38 @@ func validateTypedRequestAndScope(intent *edgev1.Intent, sc *edgev1.SignedScope)
 	}
 }
 
-// targetAuthorized is exact-match after case-normalization: targets must be
+// canonicalTarget normalizes a target for exact-match comparison: IP
+// literals (including IPv4-mapped IPv6 forms) canonicalize to the unmapped
+// address, hostnames are lower-cased with any trailing dot removed. This
+// keeps signing and enforcement consistent and prevents alternate-form
+// exclusions from being evaded.
+func canonicalTarget(target string) string {
+	t := strings.TrimSpace(target)
+	t = strings.TrimPrefix(t, "[")
+	t = strings.TrimSuffix(t, "]")
+	if ip := net.ParseIP(t); ip != nil {
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			return addr.Unmap().String()
+		}
+	}
+	return strings.TrimSuffix(strings.ToLower(t), ".")
+}
+
+// targetAuthorized is exact-match after canonicalization: targets must be
 // explicitly listed in authorized_targets and not listed in
 // excluded_targets. Exclusions always win.
 func targetAuthorized(target string, sc *edgev1.SignedScope) bool {
-	norm := strings.ToLower(strings.TrimSpace(target))
+	norm := canonicalTarget(target)
 	if norm == "" {
 		return false
 	}
 	for _, ex := range sc.GetExcludedTargets() {
-		if strings.EqualFold(strings.TrimSpace(ex), norm) {
+		if canonicalTarget(ex) == norm {
 			return false
 		}
 	}
 	for _, auth := range sc.GetAuthorizedTargets() {
-		if strings.EqualFold(strings.TrimSpace(auth), norm) {
+		if canonicalTarget(auth) == norm {
 			return true
 		}
 	}

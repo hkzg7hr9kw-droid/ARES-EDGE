@@ -1,31 +1,32 @@
-// Package broker implements Phase 3 dispatch contracts: atomic admission of
-// approved intents (Fix E) and strictly typed capability execution with
-// egress validation (Fix F, CAP_RECON_HTTP).
+// Package broker implements Phase 3 dispatch contracts: admission of
+// approved intents and strictly typed capability execution with egress
+// validation (CAP_RECON_HTTP).
 //
-// All broker state is planner-side and volatile, mirroring the Phase 2
-// policy package: no scope, policy, or key material handled here is ever
-// persisted on the Edge (zero-sensitive-state invariant). The broker never
-// trusts the caller: every admission re-verifies revocation, expiration,
-// policy generation, health, and the signed scope's rate limit under a
-// single lock, and execution requires a live single-use lease.
+// G1: all mutable dispatch state (scope, revocation, kill, generation,
+// lease registry, rate window, audit sequencing) lives in
+// dispatchstate.Authority behind one boundary. The broker is a thin
+// layer: intent digest, binding checks, preflight, emission. Mint and
+// commit delegate to typed Authority operations, so revocation
+// linearizes against commit/mint. Audit-before-emission: commit's
+// audit event appends before CommitExecution returns success.
 package broker
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 
+	"ares/dispatchstate"
 	"ares/policy"
 	edgev1 "ares/proto/ares/edge/v1"
 )
 
-// Stable dispatch-denial reason prefixes carried in PolicyDecision.reason,
-// machine-auditable without schema changes (frozen DecisionStatus enum).
 const (
 	reasonDenyDispatchCancelled   = "deny_dispatch_cancelled"
 	reasonDenyDispatchPriorDenial = "deny_dispatch_prior_denial"
@@ -39,102 +40,102 @@ const (
 )
 
 var (
-	// ErrDispatchDenied reports an atomic admission refusal; the paired
-	// PolicyDecision carries the stable reason prefix.
 	ErrDispatchDenied = errors.New("broker: dispatch denied")
-	// ErrLeaseInvalid reports a lease that cannot authorize execution:
-	// expired, cancelled, already used, or bound to a stale policy
-	// generation.
-	ErrLeaseInvalid = errors.New("broker: lease not valid for execution")
+	ErrLeaseInvalid   = errors.New("broker: lease not valid for execution")
 )
 
-// rateWindow is a fixed one-second admission window for one scope's
-// max_requests_per_sec budget. Monotonic clock only.
-type rateWindow struct {
-	start time.Time
-	count uint64
+type leaseState struct {
+	handle     dispatchstate.LeaseHandle
+	intentID   string
+	scopeID    string
+	capability edgev1.Capability
+	generation uint64
+	deadline   time.Time
+
+	intentDigest [sha256.Size]byte
+	scopeDigest  [sha256.Size]byte
+	target       string
+	method       string
+
+	watchdogStop chan struct{}
+	watchdogDone chan struct{}
+	stopOnce     sync.Once
 }
 
-// Lease is a single-use dispatch authorization bound to the policy
-// generation and intent TTL in force at admission time.
+// Lease is a single-use dispatch authorization. Lifecycle state lives
+// in the Authority lease registry; copies share the handle and cannot
+// execute independently. There is no Consume bypass: consumption only
+// via Broker.CommitExecution -> Authority.CommitLease.
 type Lease struct {
-	IntentID   string
-	ScopeID    string
-	Capability edgev1.Capability
-	Generation uint64
-	// Deadline is the monotonic instant at which the watchdog kills the
-	// lease: min(requested TTL, signed-scope UTC expiry).
-	Deadline time.Time
-
-	consumed   atomic.Bool
-	killed     atomic.Bool
-	killReason atomic.Pointer[string]
-	released   chan struct{}
-	releaseOne sync.Once
+	state *leaseState
+	auth  *dispatchstate.Authority
 }
 
-// KillReason returns why the watchdog killed the lease, if it did.
+func (l *Lease) IntentID() string              { return l.state.intentID }
+func (l *Lease) ScopeID() string               { return l.state.scopeID }
+func (l *Lease) Capability() edgev1.Capability { return l.state.capability }
+func (l *Lease) Generation() uint64            { return l.state.generation }
+func (l *Lease) Deadline() time.Time           { return l.state.deadline }
 func (l *Lease) KillReason() string {
-	if p := l.killReason.Load(); p != nil {
-		return *p
+	if l.auth != nil {
+		if info, ok := l.auth.LeaseInfo(l.state.handle); ok {
+			return info.KillReason
+		}
 	}
 	return ""
 }
 
-// Consume marks the lease used. It succeeds exactly once and only if the
-// watchdog has not killed the lease; single-use, fail-closed.
-func (l *Lease) Consume() bool {
-	if l.killed.Load() {
-		return false
-	}
-	return l.consumed.CompareAndSwap(false, true)
-}
-
-// Release ends watchdog enforcement after successful completion. It does not
-// resurrect a consumed or killed lease for execution.
+// Release stops watchdog enforcement and, on an active lease, wins
+// Active->Released in the Authority. Never resurrects.
 func (l *Lease) Release() {
-	l.releaseOne.Do(func() { close(l.released) })
-}
-
-// Broker admits approved intents for execution. All admission decisions run
-// under one mutex: revocation, expiration, scope rotation, policy
-// generation, health, and the per-scope rate limit are checked and the lease
-// minted in one atomic step, so no detached pre-check boolean can go stale
-// between check and use (Fix E).
-type Broker struct {
-	mu         sync.Mutex
-	provider   policy.StateProvider
-	generation uint64
-	windows    map[string]*rateWindow
-
-	// OnLeaseExpired is invoked by the watchdog when a lease is killed by
-	// TTL expiry or dispatch-context cancellation. It runs outside the
-	// broker lock and must be safe for concurrent use.
-	OnLeaseExpired func(lease *Lease)
-}
-
-// New creates a Broker reading dispatch state from provider. A nil provider
-// fails closed at dispatch time.
-func New(provider policy.StateProvider) *Broker {
-	return &Broker{
-		provider: provider,
-		windows:  make(map[string]*rateWindow),
+	if l == nil || l.state == nil {
+		return
+	}
+	l.state.stopWatchdog()
+	if l.auth != nil {
+		ticket, err := l.auth.ReleaseLease(l.state.handle)
+		if err == nil {
+			_ = l.auth.DeliverAndWait(ticket, []byte("lease-release intent="+l.state.intentID))
+		}
 	}
 }
 
-// SetPolicyGeneration publishes a new policy generation. Leases minted under
-// an older generation stop authorizing execution immediately.
-func (b *Broker) SetPolicyGeneration(gen uint64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.generation = gen
+func (s *leaseState) stopWatchdog() {
+	s.stopOnce.Do(func() { close(s.watchdogStop) })
 }
 
-// PolicyGeneration returns the current policy generation.
+type Broker struct {
+	auth *dispatchstate.Authority
+
+	// OnLeaseExpired fires when the watchdog kills a lease (TTL or
+	// dispatch-context cancellation), outside all locks.
+	OnLeaseExpired func(lease *Lease)
+
+	// commitBeforeLockHook: test seam before Authority.CommitLease.
+	commitBeforeLockHook func()
+}
+
+// New creates a Broker delegating to auth. Nil auth fails closed.
+func New(auth *dispatchstate.Authority) *Broker { return &Broker{auth: auth} }
+
+// Authority exposes the shared Authority (composition/tests).
+func (b *Broker) Authority() *dispatchstate.Authority { return b.auth }
+
+func (b *Broker) SetPolicyGeneration(gen uint64) {
+	if b.auth == nil {
+		return
+	}
+	ticket, err := b.auth.SetGeneration(gen)
+	if err == nil {
+		_ = b.auth.DeliverAndWait(ticket, []byte(fmt.Sprintf("generation=%d", gen)))
+	}
+}
+
 func (b *Broker) PolicyGeneration() uint64 {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.generation
+	if b.auth == nil {
+		return 0
+	}
+	return b.auth.Generation()
 }
 
 func dispatchDeny(intent *edgev1.Intent, prefix, detail string) (*edgev1.PolicyDecision, error) {
@@ -152,159 +153,281 @@ func dispatchDeny(intent *edgev1.Intent, prefix, detail string) (*edgev1.PolicyD
 	return dec, fmt.Errorf("%w: %s", ErrDispatchDenied, dec.GetReason())
 }
 
-// denyDispatch returns the dispatch failure triple with a nil lease.
 func denyDispatch(intent *edgev1.Intent, prefix, detail string) (*Lease, *edgev1.PolicyDecision, error) {
 	dec, err := dispatchDeny(intent, prefix, detail)
 	return nil, dec, err
 }
 
-// Dispatch atomically admits one approved intent and mints a single-use
-// lease bound to the current policy generation and an intent TTL bounded by
-// the signed scope's UTC expiry. prior must be an active ALLOW from the
-// Phase 2 engine; Dispatch re-verifies everything itself and denies closed
-// on any change since evaluation.
-func (b *Broker) Dispatch(
-	ctx context.Context,
-	intent *edgev1.Intent,
-	prior *edgev1.PolicyDecision,
-	ttl time.Duration,
-) (*Lease, *edgev1.PolicyDecision, error) {
+// IntentDigest returns a domain-separated SHA-256 over the deterministic
+// protobuf encoding of the complete intent. Altering any field — target,
+// method, headers, body, scope, justification — changes the digest even if
+// intent_id is retained. This is the single canonical intent digest: lease
+// binding and planner evidence attribution both use it, so an evidence
+// record's intent_digest proves exactly which intent the lease authorized.
+func IntentDigest(intent *edgev1.Intent) ([sha256.Size]byte, error) {
+	if intent == nil {
+		return [sha256.Size]byte{}, fmt.Errorf("%w: nil intent", ErrLeaseInvalid)
+	}
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(intent)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	h := sha256.New()
+	h.Write([]byte("ares-edge:lease-intent:v1:"))
+	h.Write(raw)
+	var out [sha256.Size]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+func scopeDigestOf(sc *edgev1.SignedScope) ([sha256.Size]byte, error) {
+	digest, err := policy.ScopeDigest(sc)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	h := sha256.New()
+	h.Write([]byte("ares-edge:lease-scope:v1:"))
+	h.Write(digest[:])
+	h.Write(sc.GetSignature())
+	var out [sha256.Size]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+// operationTargetMethod extracts the authorized target and (for HTTP) method
+// bound into the lease for audit and mismatch checks.
+func operationTargetMethod(intent *edgev1.Intent) (target, method string) {
+	switch intent.GetCapability() {
+	case edgev1.Capability_CAP_RECON_HTTP:
+		method = intent.GetHttp().GetMethod()
+		if method == "" {
+			method = "GET"
+		}
+		return intent.GetHttp().GetUrl(), method
+	case edgev1.Capability_CAP_RECON_DNS:
+		return intent.GetDns().GetHostname(), ""
+	case edgev1.Capability_CAP_RECON_PORTSCAN:
+		return intent.GetPortscan().GetTarget(), ""
+	default:
+		return "", ""
+	}
+}
+
+// Dispatch admits one approved intent: advisory checks, then
+// Authority.AdmitMint (revocation/health/rate linearize there), then
+// mint audit append before the lease is exposed (§8.2).
+func (b *Broker) Dispatch(ctx context.Context, intent *edgev1.Intent, prior *edgev1.PolicyDecision, ttl time.Duration) (*Lease, *edgev1.PolicyDecision, error) {
 	if ctx.Err() != nil {
 		return denyDispatch(intent, reasonDenyDispatchCancelled, "execution context cancelled prior to dispatch")
+	}
+	if intent != nil {
+		intent = proto.Clone(intent).(*edgev1.Intent)
 	}
 	if intent == nil || prior == nil || prior.GetStatus() != edgev1.DecisionStatus_DECISION_ALLOW {
 		return denyDispatch(intent, reasonDenyDispatchPriorDenial, "prior decision not an active ALLOW")
 	}
-	if b.provider == nil {
-		return denyDispatch(intent, reasonDenyDispatchUnhealthy, "dispatch state provider unconfigured")
+	if b.auth == nil {
+		return denyDispatch(intent, reasonDenyDispatchUnhealthy, "dispatch authority unconfigured")
 	}
-	if !b.provider.SystemHealthy() {
-		return denyDispatch(intent, reasonDenyDispatchUnhealthy, "system not in healthy dispatch state")
-	}
-
 	scope := intent.GetScope()
 	scopeID := scope.GetScopeId()
-	if b.provider.IsRevoked(scopeID) {
+	if !b.auth.Healthy() {
+		return denyDispatch(intent, reasonDenyDispatchUnhealthy, "system not in healthy dispatch state")
+	}
+	if b.auth.Revoked(scopeID) {
 		return denyDispatch(intent, reasonDenyDispatchRevoked, "scope revoked prior to dispatch")
 	}
-	current, ok := b.provider.CurrentScope(scopeID)
+	current, ok := b.auth.CurrentScope(scopeID)
 	if !ok || current == nil || !proto.Equal(current, scope) {
 		return denyDispatch(intent, reasonDenyDispatchRotated, "scope rotated or amended since policy evaluation")
 	}
-	nowUTC := b.provider.NowUTCUnix()
-	if scope.GetExpiresAtUnix() <= 0 || nowUTC >= uint64(scope.GetExpiresAtUnix()) {
+	if scope.GetExpiresAtUnix() <= 0 || time.Now().Unix() >= scope.GetExpiresAtUnix() {
 		return denyDispatch(intent, reasonDenyDispatchExpired, "signed scope expired in UTC time")
 	}
-
-	b.mu.Lock()
-	var lease *Lease
-	var dec *edgev1.PolicyDecision
-	var err error
-	if maxPerSec := scope.GetMaxRequestsPerSec(); !b.admitRate(scopeID, maxPerSec) {
-		dec, err = dispatchDeny(intent, reasonDenyDispatchRateLimit,
-			fmt.Sprintf("scope max_requests_per_sec budget exhausted (%d)", maxPerSec))
-	} else if ttl <= 0 {
-		dec, err = dispatchDeny(intent, reasonDenyDispatchTTL, "non-positive intent TTL")
-	} else {
-		deadline := time.Now().Add(ttl)
-		if utcRemaining := time.Until(time.Unix(scope.GetExpiresAtUnix(), 0)); utcRemaining < deadline.Sub(time.Now()) {
-			deadline = time.Now().Add(utcRemaining)
-		}
-		if !deadline.After(time.Now()) {
-			dec, err = dispatchDeny(intent, reasonDenyDispatchExpired, "intent TTL extends past scope UTC expiry")
-		} else {
-			lease = &Lease{
-				IntentID:   intent.GetIntentId(),
-				ScopeID:    scopeID,
-				Capability: intent.GetCapability(),
-				Generation: b.generation,
-				Deadline:   deadline,
-				released:   make(chan struct{}),
-			}
-			go b.watchdog(lease, ctx)
-		}
+	if ttl <= 0 {
+		return denyDispatch(intent, reasonDenyDispatchTTL, "non-positive intent TTL")
 	}
-	b.mu.Unlock()
-
+	intentDigest, digestErr := IntentDigest(intent)
+	scopeDigest, scopeDigestErr := scopeDigestOf(scope)
+	if digestErr != nil || scopeDigestErr != nil {
+		return denyDispatch(intent, reasonDenyLeaseInvalid, "could not bind lease to intent/scope digest")
+	}
+	target, method := operationTargetMethod(intent)
+	deadline := time.Now().Add(ttl)
+	if exp := time.Unix(scope.GetExpiresAtUnix(), 0); exp.Before(deadline) {
+		deadline = exp
+	}
+	if !deadline.After(time.Now()) {
+		return denyDispatch(intent, reasonDenyDispatchExpired, "intent TTL extends past scope UTC expiry")
+	}
+	handle, ticket, err := b.auth.AdmitMint(dispatchstate.MintRequest{ScopeID: scopeID, Digest: intentDigest, Deadline: deadline})
 	if err != nil {
-		return nil, dec, err
+		_ = b.auth.DeliverAndWait(ticket, []byte("mint-denied intent="+intent.GetIntentId()))
+		switch {
+		case errors.Is(err, dispatchstate.ErrRateLimited):
+			return denyDispatch(intent, reasonDenyDispatchRateLimit,
+				fmt.Sprintf("scope max_requests_per_sec budget exhausted (%d)", scope.GetMaxRequestsPerSec()))
+		case errors.Is(err, dispatchstate.ErrRevoked):
+			return denyDispatch(intent, reasonDenyDispatchRevoked, "scope revoked prior to dispatch")
+		case errors.Is(err, dispatchstate.ErrUnhealthy):
+			return denyDispatch(intent, reasonDenyDispatchUnhealthy, "system not in healthy dispatch state")
+		case errors.Is(err, dispatchstate.ErrScopeExpired), errors.Is(err, dispatchstate.ErrDeadlinePassed):
+			return denyDispatch(intent, reasonDenyDispatchExpired, "signed scope expired in UTC time")
+		case errors.Is(err, dispatchstate.ErrScopeMismatch):
+			return denyDispatch(intent, reasonDenyDispatchRotated, "scope rotated or amended since policy evaluation")
+		default:
+			return denyDispatch(intent, reasonDenyLeaseInvalid, err.Error())
+		}
 	}
+	lease := &Lease{auth: b.auth, state: &leaseState{
+		handle: handle, intentID: intent.GetIntentId(), scopeID: scopeID,
+		capability: intent.GetCapability(), generation: b.auth.Generation(),
+		deadline: deadline, intentDigest: intentDigest, scopeDigest: scopeDigest,
+		target: target, method: method,
+		watchdogStop: make(chan struct{}), watchdogDone: make(chan struct{}),
+	}}
+	if err := b.auth.DeliverAndWait(ticket, []byte("mint intent="+intent.GetIntentId())); err != nil {
+		kt, _ := b.auth.KillLease(handle, "mint-audit-failure")
+		_ = b.auth.DeliverAndWait(kt, []byte("lease-kill mint-audit-failure"))
+		return denyDispatch(intent, reasonDenyLeaseInvalid, "mint audit append failed; lease killed")
+	}
+	go b.watchdog(lease, ctx)
 	return lease, nil, nil
 }
 
-// admitRate consumes one slot of the scope's fixed one-second window. It
-// must be called with b.mu held; a zero max_requests_per_sec admits nothing
-// (fail closed).
-func (b *Broker) admitRate(scopeID string, maxPerSec uint32) bool {
-	if maxPerSec == 0 {
-		return false
-	}
-	now := time.Now()
-	w, ok := b.windows[scopeID]
-	if !ok || now.Sub(w.start) >= time.Second {
-		w = &rateWindow{start: now}
-		b.windows[scopeID] = w
-	}
-	if w.count >= uint64(maxPerSec) {
-		return false
-	}
-	w.count++
-	return true
-}
-
-// watchdog enforces the lease deadline and dispatch-context cancellation
-// outside the broker lock (Fix E): a lease that outlives its TTL, or whose
-// dispatch context is cancelled, is killed and OnLeaseExpired fires. A
-// released lease stops enforcement without a kill.
 func (b *Broker) watchdog(lease *Lease, dispatchCtx context.Context) {
-	timer := time.NewTimer(time.Until(lease.Deadline))
+	if lease.state.watchdogDone != nil {
+		defer close(lease.state.watchdogDone)
+	}
+	timer := time.NewTimer(time.Until(lease.state.deadline))
 	defer timer.Stop()
 	select {
 	case <-timer.C:
 		b.killLease(lease, "intent ttl expired")
 	case <-dispatchCtx.Done():
 		b.killLease(lease, "dispatch context cancelled")
-	case <-lease.released:
+	case <-lease.state.watchdogStop:
 	}
 }
 
 func (b *Broker) killLease(lease *Lease, reason string) {
-	if lease.killed.CompareAndSwap(false, true) {
-		lease.killReason.Store(&reason)
+	ticket, err := b.auth.KillLease(lease.state.handle, reason)
+	if err == nil || errors.Is(err, dispatchstate.ErrAppliedNotRecorded) {
+		_ = b.auth.DeliverAndWait(ticket, []byte("lease-kill "+reason))
 		if b.OnLeaseExpired != nil {
 			b.OnLeaseExpired(lease)
 		}
 	}
 }
 
-// AuthorizeExecution is the pre-execution gate: it re-checks revocation,
-// health, lease kill/cancellation state, single use, and policy generation
-// under one lock immediately before any capability executes. It does not
-// consume the lease; the executor consumes it via Lease.Consume only after
-// every other validation passes.
-func (b *Broker) AuthorizeExecution(lease *Lease) error {
-	if lease == nil {
-		return fmt.Errorf("%w: nil lease", ErrLeaseInvalid)
+func prepareAuthorization(lease *Lease, intent *edgev1.Intent) (intentDigest, scopeDigest [sha256.Size]byte, err error) {
+	if lease == nil || lease.state == nil {
+		return intentDigest, scopeDigest, fmt.Errorf("%w: nil lease", ErrLeaseInvalid)
 	}
-	if lease.killed.Load() {
-		return fmt.Errorf("%w: lease killed by watchdog: %s", ErrLeaseInvalid, lease.KillReason())
+	if intent == nil {
+		return intentDigest, scopeDigest, fmt.Errorf("%w: nil intent presented for lease", ErrLeaseInvalid)
 	}
-	if lease.consumed.Load() {
-		return fmt.Errorf("%w: lease already consumed", ErrLeaseInvalid)
+	intentDigest, err = IntentDigest(intent)
+	if err != nil {
+		return intentDigest, scopeDigest, err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if lease.Generation != b.generation {
-		return fmt.Errorf("%w: lease bound to policy generation %d, current is %d", ErrLeaseInvalid, lease.Generation, b.generation)
+	scopeDigest, err = scopeDigestOf(intent.GetScope())
+	if err != nil {
+		return intentDigest, scopeDigest, fmt.Errorf("%w: lease is not bound to the presented intent (scope cannot be digested: %v)", ErrLeaseInvalid, err)
 	}
-	if b.provider == nil {
-		return fmt.Errorf("%w: dispatch state provider unconfigured", ErrLeaseInvalid)
+	return intentDigest, scopeDigest, nil
+}
+
+func (b *Broker) checkBinding(lease *Lease, intent *edgev1.Intent, intentDigest, scopeDigest [sha256.Size]byte) error {
+	target, method := operationTargetMethod(intent)
+	if subtle.ConstantTimeCompare(intentDigest[:], lease.state.intentDigest[:]) != 1 ||
+		subtle.ConstantTimeCompare(scopeDigest[:], lease.state.scopeDigest[:]) != 1 ||
+		intent.GetIntentId() != lease.state.intentID ||
+		intent.GetScope().GetScopeId() != lease.state.scopeID ||
+		intent.GetCapability() != lease.state.capability ||
+		target != lease.state.target || method != lease.state.method {
+		return fmt.Errorf("%w: lease is not bound to the presented intent (digest/target/capability/method/scope mismatch)", ErrLeaseInvalid)
 	}
-	if !b.provider.SystemHealthy() {
+	return nil
+}
+
+// AuthorizeExecution is the advisory pre-execution gate. It does not
+// consume; CommitExecution revalidates inside the Authority boundary.
+func (b *Broker) AuthorizeExecution(lease *Lease, intent *edgev1.Intent) error {
+	intentDigest, scopeDigest, err := prepareAuthorization(lease, intent)
+	if err != nil {
+		return err
+	}
+	if err := b.checkBinding(lease, intent, intentDigest, scopeDigest); err != nil {
+		return err
+	}
+	if b.auth == nil {
+		return fmt.Errorf("%w: dispatch authority unconfigured", ErrLeaseInvalid)
+	}
+	info, ok := b.auth.LeaseInfo(lease.state.handle)
+	if !ok || info.Terminal {
+		return fmt.Errorf("%w: lease not active: %s", ErrLeaseInvalid, lease.KillReason())
+	}
+	if lease.state.generation != b.auth.Generation() {
+		return fmt.Errorf("%w: lease bound to policy generation %d, current is %d", ErrLeaseInvalid, lease.state.generation, b.auth.Generation())
+	}
+	if !b.auth.Healthy() {
 		return fmt.Errorf("%w: system not in healthy dispatch state", ErrLeaseInvalid)
 	}
-	if b.provider.IsRevoked(lease.ScopeID) {
-		return fmt.Errorf("%w: scope %q revoked since dispatch", ErrLeaseInvalid, lease.ScopeID)
+	if b.auth.Revoked(lease.state.scopeID) {
+		return fmt.Errorf("%w: scope %q revoked since dispatch", ErrLeaseInvalid, lease.state.scopeID)
+	}
+	current, ok := b.auth.CurrentScope(lease.state.scopeID)
+	if !ok || current == nil || !proto.Equal(current, intent.GetScope()) {
+		return fmt.Errorf("%w: scope %q rotated or amended since dispatch", ErrLeaseInvalid, lease.state.scopeID)
+	}
+	if exp := intent.GetScope().GetExpiresAtUnix(); exp <= 0 || time.Now().Unix() >= exp {
+		return fmt.Errorf("%w: signed scope expired since dispatch", ErrLeaseInvalid)
+	}
+	if !lease.state.deadline.After(time.Now()) {
+		return fmt.Errorf("%w: lease deadline passed", ErrLeaseInvalid)
+	}
+	return nil
+}
+
+// CommitExecution is the atomic commit gate. Binding is checked
+// broker-side (immutable), then Authority.CommitLease revalidates
+// revocation/generation/health/deadline/cancellation and consumes
+// inside the one boundary — revocation linearizes against commit.
+// The commit audit event is delivered and appended before success
+// returns (audit-before-emission); append failure suppresses the
+// attempt, lease stays Consumed.
+func (b *Broker) CommitExecution(ctx context.Context, lease *Lease, intent *edgev1.Intent) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w: execution context cancelled before commit: %v", ErrLeaseInvalid, ctx.Err())
+	}
+	intentDigest, scopeDigest, err := prepareAuthorization(lease, intent)
+	if err != nil {
+		return err
+	}
+	if err := b.checkBinding(lease, intent, intentDigest, scopeDigest); err != nil {
+		return err
+	}
+	if b.auth == nil {
+		return fmt.Errorf("%w: dispatch authority unconfigured", ErrLeaseInvalid)
+	}
+	if b.commitBeforeLockHook != nil {
+		b.commitBeforeLockHook()
+	}
+	// Explicit opt-in: a background-like context (nil Done) is an
+	// uncancellable attempt, stated here in composition code rather
+	// than silently assumed inside the boundary (§3.5).
+	cancel := dispatchstate.CancellationFromContext(ctx)
+	if !cancel.Valid() {
+		cancel = dispatchstate.NeverCancelled()
+	}
+	ticket, err := b.auth.CommitLease(lease.state.handle, intentDigest, cancel)
+	if err != nil {
+		_ = b.auth.DeliverAndWait(ticket, []byte("commit-denied intent="+intent.GetIntentId()))
+		return fmt.Errorf("%w: %v", ErrLeaseInvalid, err)
+	}
+	if err := b.auth.DeliverAndWait(ticket, []byte("commit intent="+intent.GetIntentId())); err != nil {
+		return fmt.Errorf("%w: commit audit append failed, emission suppressed: %v", ErrLeaseInvalid, err)
 	}
 	return nil
 }

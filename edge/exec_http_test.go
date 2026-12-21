@@ -11,11 +11,24 @@ import (
 	edgev1 "ares/proto/ares/edge/v1"
 )
 
+func testScope(targets ...string) *edgev1.SignedScope {
+	return &edgev1.SignedScope{
+		ScopeId:           "scope-edge-unit",
+		AuthorizedTargets: targets,
+		AllowedPorts:      []uint32{80, 443},
+		MaxRequestsPerSec: 25,
+		ExpiresAtUnix:     2000000000,
+		IssuerKeyId:       "human-key-1",
+		PolicyVersion:     "1",
+	}
+}
+
 func httpIntent(url, method string) *edgev1.Intent {
 	return &edgev1.Intent{
 		IntentId:   "intent-http-unit",
 		Capability: edgev1.Capability_CAP_RECON_HTTP,
 		Request:    &edgev1.Intent_Http{Http: &edgev1.HTTPRequest{Url: url, Method: method}},
+		Scope:      testScope("example.com"),
 	}
 }
 
@@ -56,7 +69,7 @@ func (s *stubRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 
 func TestHTTPExecutorHappyPath(t *testing.T) {
 	var seen http.Request
-	exec := &HTTPExecutor{RoundTripper: &stubRoundTripper{status: 200, body: "ok", seen: &seen}}
+	exec := &HTTPExecutor{roundTripper: &stubRoundTripper{status: 200, body: "ok", seen: &seen}}
 	summary, err := exec.Execute(context.Background(), httpIntent("https://example.com/status", "get"))
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -76,13 +89,13 @@ func TestHTTPExecutorRejectsBadInput(t *testing.T) {
 		want   string
 	}{
 		{"POST rejected", httpIntent("https://example.com", "POST"), "unsupported HTTP method"},
-		{"file scheme rejected", httpIntent("file:///etc/passwd", "GET"), "not allowed"},
-		{"no host", httpIntent("https://", "GET"), "host must not be empty"},
+		{"file scheme rejected", httpIntent("file:///etc/passwd", "GET"), "not in {http, https}"},
+		{"no host", httpIntent("https://", "GET"), "has no host"},
 		{"missing request", &edgev1.Intent{IntentId: "i", Capability: edgev1.Capability_CAP_RECON_HTTP}, "no request"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			exec := &HTTPExecutor{RoundTripper: &stubRoundTripper{status: 200}}
+			exec := &HTTPExecutor{roundTripper: &stubRoundTripper{status: 200}}
 			_, err := exec.Execute(context.Background(), tc.intent)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected error containing %q, got %v", tc.want, err)
@@ -92,7 +105,7 @@ func TestHTTPExecutorRejectsBadInput(t *testing.T) {
 }
 
 func TestHTTPExecutorTimeout(t *testing.T) {
-	exec := &HTTPExecutor{RoundTripper: &stubRoundTripper{status: 200, delay: time.Second}, Timeout: 50 * time.Millisecond}
+	exec := &HTTPExecutor{roundTripper: &stubRoundTripper{status: 200, delay: time.Second}, Timeout: 50 * time.Millisecond}
 	start := time.Now()
 	_, err := exec.Execute(context.Background(), httpIntent("https://example.com", "GET"))
 	if err == nil {

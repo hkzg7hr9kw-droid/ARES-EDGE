@@ -178,6 +178,14 @@ func TestBrokerDenyOutcomeRecorded(t *testing.T) {
 	if payloads[1]["outcome"] != "broker_deny" {
 		t.Fatalf("rate-limited dispatch must record broker_deny, got %v", payloads[1])
 	}
+	// intent_digest is present on every outcome path, deny included, and
+	// equals the canonical broker digest of the dispatched intent.
+	wantDigest := intentDigest(t, fixture.intent)
+	for i, payload := range payloads {
+		if payload["intent_digest"] != wantDigest {
+			t.Fatalf("payload %d intent_digest=%v, want %s", i, payload["intent_digest"], wantDigest)
+		}
+	}
 	if report := chain.Verify(context.Background()); !report.ChainValid {
 		t.Fatalf("chain must verify, got %+v", report)
 	}

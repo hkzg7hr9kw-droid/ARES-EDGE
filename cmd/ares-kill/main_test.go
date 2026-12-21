@@ -1,6 +1,7 @@
 package main
 
 import (
+	"ares/opcmd"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -123,18 +124,18 @@ func TestEncodeSignedKillEnvelopeShape(t *testing.T) {
 	priv := parsed.(ed25519.PrivateKey)
 
 	now := time.Now().UTC()
-	envelope, err := encodeSignedKill("kill-op-1", priv, "edge-a", "drill", now, 30*time.Second)
+	envelope, err := opcmd.EncodeSignedKill("kill-op-1", priv, "edge-a", "drill", now, 30*time.Second)
 	if err != nil {
 		t.Fatalf("encodeSignedKill: %v", err)
 	}
-	if !strings.HasPrefix(envelope, killDomain) {
+	if !strings.HasPrefix(envelope, opcmd.KillEnvelopeDomain) {
 		t.Fatalf("envelope must carry the domain prefix, got %q", envelope)
 	}
-	wire, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(envelope, killDomain))
+	wire, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(envelope, opcmd.KillEnvelopeDomain))
 	if err != nil {
 		t.Fatalf("decode envelope: %v", err)
 	}
-	parsedEnvelope := &signedKillEnvelope{}
+	parsedEnvelope := &opcmd.SignedKillEnvelope{}
 	if err := json.Unmarshal(wire, parsedEnvelope); err != nil {
 		t.Fatalf("parse envelope: %v", err)
 	}
@@ -146,7 +147,7 @@ func TestEncodeSignedKillEnvelopeShape(t *testing.T) {
 	if !ed25519.Verify(pub, raw, parsedEnvelope.Signature) {
 		t.Fatal("signature must verify over the exact payload bytes")
 	}
-	if payload.Type != killDomain || payload.Target != "edge-a" || payload.KeyID != "kill-op-1" {
+	if payload.Type != opcmd.KillEnvelopeDomain || payload.Target != "edge-a" || payload.KeyID != "kill-op-1" {
 		t.Fatalf("unexpected payload %+v", payload)
 	}
 	if payload.ExpiresAtUnix <= payload.IssuedAtUnix {

@@ -16,6 +16,7 @@ func portscanIntent(target string, ports ...uint32) *edgev1.Intent {
 		IntentId:   "intent-portscan-unit",
 		Capability: edgev1.Capability_CAP_RECON_PORTSCAN,
 		Request:    &edgev1.Intent_Portscan{Portscan: &edgev1.PortScanRequest{Target: target, Ports: ports}},
+		Scope:      testScope("example.com", "slow.example.com"),
 	}
 }
 
@@ -42,7 +43,7 @@ func (f *fakeDialer) DialContext(ctx context.Context, addr string) (net.Conn, er
 
 func TestPortScanExecutorHappyPath(t *testing.T) {
 	dialer := &fakeDialer{open: map[string]bool{"example.com:443": true}}
-	exec := &PortScanExecutor{Dialer: dialer.DialContext}
+	exec := &PortScanExecutor{dialer: dialer.DialContext}
 	summary, err := exec.Execute(context.Background(), portscanIntent("example.com", 443, 80, 80))
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -70,7 +71,7 @@ func TestPortScanExecutorRejectsBadInput(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			exec := &PortScanExecutor{Dialer: func(_ context.Context, _ string) (net.Conn, error) {
+			exec := &PortScanExecutor{dialer: func(_ context.Context, _ string) (net.Conn, error) {
 				t.Fatal("dialer must not run for invalid input")
 				return nil, nil
 			}}
@@ -87,11 +88,13 @@ func TestPortScanExecutorCapsPortList(t *testing.T) {
 	for i := 1; i <= 1025; i++ {
 		ports = append(ports, uint32(i))
 	}
-	exec := &PortScanExecutor{Dialer: func(_ context.Context, _ string) (net.Conn, error) {
+	exec := &PortScanExecutor{dialer: func(_ context.Context, _ string) (net.Conn, error) {
 		t.Fatal("dialer must not run when the port list is over the cap")
 		return nil, nil
 	}}
-	_, err := exec.Execute(context.Background(), portscanIntent("example.com", ports...))
+	intent := portscanIntent("example.com", ports...)
+	intent.Scope.AllowedPorts = ports
+	_, err := exec.Execute(context.Background(), intent)
 	if err == nil || !strings.Contains(err.Error(), "port list exceeds") {
 		t.Fatalf("expected port-list cap error, got %v", err)
 	}
@@ -99,7 +102,7 @@ func TestPortScanExecutorCapsPortList(t *testing.T) {
 
 func TestPortScanExecutorTimeoutBoundsAndEnforcement(t *testing.T) {
 	dialer := &fakeDialer{slowFor: "slow.example.com:80", delay: time.Second}
-	exec := &PortScanExecutor{Dialer: dialer.DialContext, MaxPortTimeout: 50 * time.Millisecond}
+	exec := &PortScanExecutor{dialer: dialer.DialContext, MaxPortTimeout: 50 * time.Millisecond}
 	intent := &edgev1.Intent{
 		IntentId:   "intent-portscan-timeout",
 		Capability: edgev1.Capability_CAP_RECON_PORTSCAN,
@@ -108,6 +111,7 @@ func TestPortScanExecutorTimeoutBoundsAndEnforcement(t *testing.T) {
 			Ports:     []uint32{80},
 			TimeoutMs: 60000,
 		}},
+		Scope: testScope("slow.example.com"),
 	}
 	start := time.Now()
 	summary, err := exec.Execute(context.Background(), intent)
@@ -124,7 +128,7 @@ func TestPortScanExecutorTimeoutBoundsAndEnforcement(t *testing.T) {
 
 func TestPortScanExecutorHonorsContextCancellation(t *testing.T) {
 	dialer := &fakeDialer{slowFor: "slow.example.com:80", delay: 5 * time.Second}
-	exec := &PortScanExecutor{Dialer: dialer.DialContext}
+	exec := &PortScanExecutor{dialer: dialer.DialContext}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	_, err := exec.Execute(ctx, portscanIntent("slow.example.com", 80))

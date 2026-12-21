@@ -28,7 +28,9 @@ var (
 )
 
 // KeyRing resolves issuer key IDs to Ed25519 public keys. Implementations
-// must treat unknown key IDs as verification failures (fail closed).
+// must treat unknown key IDs as verification failures (fail closed) and
+// must return a defensive copy: callers may retain or mutate the returned
+// slice, and that must never alter the ring's key material.
 type KeyRing interface {
 	PublicKey(issuerKeyID string) (ed25519.PublicKey, bool)
 }
@@ -49,7 +51,10 @@ func NewStaticKeyRing(keys map[string]ed25519.PublicKey) *StaticKeyRing {
 	return &StaticKeyRing{keys: copied}
 }
 
-// PublicKey returns the issuer key for issuerKeyID, or false (fail closed).
+// PublicKey returns a defensive copy of the issuer key for issuerKeyID,
+// or false (fail closed). Mutating the returned slice cannot alter the
+// ring's key material; together with the constructor's defensive copy,
+// neither direction aliases the ring's internal keys.
 func (r *StaticKeyRing) PublicKey(issuerKeyID string) (ed25519.PublicKey, bool) {
 	if r == nil {
 		return nil, false
@@ -58,7 +63,7 @@ func (r *StaticKeyRing) PublicKey(issuerKeyID string) (ed25519.PublicKey, bool) 
 	if !ok || len(pub) != ed25519.PublicKeySize {
 		return nil, false
 	}
-	return pub, true
+	return append(ed25519.PublicKey(nil), pub...), true
 }
 
 // CanonicalScopeBytes returns the deterministic ScopeData serialization:

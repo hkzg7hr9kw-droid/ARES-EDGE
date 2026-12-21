@@ -317,6 +317,34 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ares-cli: %v\n", err)
 		return exitDeny
 	}
+	if cap == edgev1.Capability_CAP_RECON_HTTP && len(ports) == 0 {
+		// F8: never silently sign a non-default URL port into the
+		// scope-global allowed_ports — that would authorize it for every
+		// target in the profile. The scheme-default port may be derived
+		// (and is disclosed below before signing); anything else requires
+		// an explicit -ports argument.
+		parsed, err := url.Parse(reqTarget)
+		if err != nil {
+			fmt.Fprintf(stderr, "ares-cli: -target: invalid URL %q\n", reqTarget)
+			return exitDeny
+		}
+		defaultPort := uint32(80)
+		if parsed.Scheme == "https" {
+			defaultPort = 443
+		}
+		if portStr := parsed.Port(); portStr != "" {
+			n, err := strconv.ParseUint(portStr, 10, 32)
+			if err != nil || n == 0 || n > 65535 {
+				fmt.Fprintf(stderr, "ares-cli: -target: invalid port %q in URL (must be 1..65535)\n", portStr)
+				return exitDeny
+			}
+			if uint32(n) != defaultPort {
+				fmt.Fprintf(stderr, "ares-cli: target URL uses non-default port %d; pass -ports %d explicitly to authorize it (allowed_ports apply scope-wide to all targets)\n", n, n)
+				return exitDeny
+			}
+		}
+		ports = []uint32{defaultPort}
+	}
 	if cap == edgev1.Capability_CAP_RECON_PORTSCAN && len(ports) == 0 {
 		fmt.Fprintln(stderr, "ares-cli: -ports is required and must not be empty when -cap portscan is selected")
 		return exitDeny
@@ -389,6 +417,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		IssuerKeyId:       issuerKeyID,
 		PolicyVersion:     policyVersion,
 	}
+	// Disclose the effective authorization being signed (F8): targets,
+	// exclusions, and scope-global allowed_ports, before signing.
+	fmt.Fprintf(stdout, "signing scope: authorized_targets=%v excluded_targets=%v allowed_ports=%v\n",
+		scope.GetAuthorizedTargets(), scope.GetExcludedTargets(), scope.GetAllowedPorts())
 	if _, err := policy.SignScope(priv, scope); err != nil {
 		fmt.Fprintf(stderr, "ares-cli: sign scope: %v\n", err)
 		return exitDeny
@@ -594,6 +626,11 @@ func loadHITLPublicKey(path string) (ed25519.PublicKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read HITL public key: %w", err)
 	}
+	// Exact-length binary key before any text treatment, as in
+	// loadPrivateKey: whitespace-valued edge bytes are valid key bytes.
+	if len(data) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(append([]byte(nil), data...)), nil
+	}
 	if block, _ := pem.Decode(data); block != nil {
 		if block.Type != "PUBLIC KEY" {
 			return nil, fmt.Errorf("unsupported PEM block type %q (want PKIX \"PUBLIC KEY\")", block.Type)
@@ -765,6 +802,17 @@ func loadPrivateKey(path string) (ed25519.PrivateKey, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read key file: %w", err)
+	}
+	// Exact-length binary keys are checked before any text treatment:
+	// TrimSpace would strip valid whitespace-valued bytes from the edges
+	// of a random seed/private key and corrupt its length. A PKCS#8 PEM
+	// encoding is always longer than a raw private key, so this cannot
+	// shadow the PEM path.
+	switch len(data) {
+	case ed25519.PrivateKeySize:
+		return ed25519.PrivateKey(append([]byte(nil), data...)), nil
+	case ed25519.SeedSize:
+		return ed25519.NewKeyFromSeed(data), nil
 	}
 	if block, _ := pem.Decode(data); block != nil {
 		if block.Type != "PRIVATE KEY" {

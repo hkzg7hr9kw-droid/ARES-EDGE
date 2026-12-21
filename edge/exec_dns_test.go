@@ -15,11 +15,12 @@ func dnsIntent(hostname, recordType string) *edgev1.Intent {
 		IntentId:   "intent-dns-unit",
 		Capability: edgev1.Capability_CAP_RECON_DNS,
 		Request:    &edgev1.Intent_Dns{Dns: &edgev1.DNSRequest{Hostname: hostname, RecordType: recordType}},
+		Scope:      testScope("example.com"),
 	}
 }
 
 func TestDNSExecutorHappyPath(t *testing.T) {
-	exec := &DNSExecutor{Lookup: func(_ context.Context, hostname, recordType string) ([]string, error) {
+	exec := &DNSExecutor{lookup: func(_ context.Context, hostname, recordType string) ([]string, error) {
 		if hostname != "example.com" || recordType != "A" {
 			t.Fatalf("unexpected lookup %s %s", hostname, recordType)
 		}
@@ -39,7 +40,7 @@ func TestDNSExecutorCapsAnswers(t *testing.T) {
 	for i := 0; i < 33; i++ {
 		answers = append(answers, "10.0.0.1")
 	}
-	exec := &DNSExecutor{Lookup: func(_ context.Context, _, _ string) ([]string, error) {
+	exec := &DNSExecutor{lookup: func(_ context.Context, _, _ string) ([]string, error) {
 		return answers, nil
 	}, MaxAnswers: 32}
 	summary, err := exec.Execute(context.Background(), dnsIntent("example.com", "A"))
@@ -66,7 +67,7 @@ func TestDNSExecutorRejectsBadInput(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			exec := &DNSExecutor{Lookup: func(_ context.Context, _, _ string) ([]string, error) {
+			exec := &DNSExecutor{lookup: func(_ context.Context, _, _ string) ([]string, error) {
 				t.Fatal("lookup must not run for invalid input")
 				return nil, nil
 			}}
@@ -87,7 +88,7 @@ func TestDNSExecutorMissingRequest(t *testing.T) {
 }
 
 func TestDNSExecutorTimeout(t *testing.T) {
-	exec := &DNSExecutor{Lookup: func(ctx context.Context, _, _ string) ([]string, error) {
+	exec := &DNSExecutor{lookup: func(ctx context.Context, _, _ string) ([]string, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}, Timeout: 50 * time.Millisecond}

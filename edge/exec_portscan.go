@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"ares/policy"
 	edgev1 "ares/proto/ares/edge/v1"
 )
 
@@ -20,8 +21,10 @@ type DialFunc func(ctx context.Context, addr string) (net.Conn, error)
 // timeout from TimeoutMs (bounded 1..5000ms), a worker pool cap, and an
 // injectable dialer. Open/closed results only — no banners are captured.
 type PortScanExecutor struct {
-	// Dialer overrides probing (tests); nil uses a plain net.Dialer.
-	Dialer DialFunc
+	// Test-only injection seams (unexported, F4); nil uses a plain
+	// net.Dialer dialing scope-validated, pinned IPs and system resolver.
+	dialer          DialFunc
+	resolveOverride func(ctx context.Context, host string) ([]net.IP, error)
 	// MaxPorts caps the port list (<= 0 → 1024).
 	MaxPorts int
 	// MaxPortTimeout bounds the per-port timeout (<= 0 → 5s).
@@ -40,8 +43,21 @@ func (e *PortScanExecutor) Execute(ctx context.Context, intent *edgev1.Intent) (
 	if target == "" {
 		return "", fmt.Errorf("edge: portscan target must not be empty")
 	}
-	if err := validateHostname(strings.Split(target, ":")[0]); err != nil {
-		return "", fmt.Errorf("edge: invalid portscan target: %w", err)
+	host := target
+	if ip := net.ParseIP(host); ip == nil {
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if err := validateHostname(host); err != nil {
+			return "", fmt.Errorf("edge: invalid portscan target: %w", err)
+		}
+	}
+	sc := intent.GetScope()
+	if sc == nil {
+		return "", fmt.Errorf("edge: intent carries no signed scope; destination cannot be authorized")
+	}
+	if !policy.TargetAuthorized(host, sc) {
+		return "", fmt.Errorf("edge: portscan target %q out of scope or excluded", host)
 	}
 
 	maxPorts := e.MaxPorts
@@ -53,6 +69,9 @@ func (e *PortScanExecutor) Execute(ctx context.Context, intent *edgev1.Intent) (
 	for _, port := range req.GetPorts() {
 		if port < 1 || port > 65535 {
 			return "", fmt.Errorf("edge: port %d out of range 1..65535", port)
+		}
+		if !policy.PortAllowed(port, sc.GetAllowedPorts()) {
+			return "", fmt.Errorf("edge: port %d not in signed scope allowed_ports", port)
 		}
 		if seen[port] {
 			continue
@@ -80,7 +99,40 @@ func (e *PortScanExecutor) Execute(ctx context.Context, intent *edgev1.Intent) (
 		portTimeout = maxTimeout
 	}
 
-	dialer := e.Dialer
+	// Destination validation: hostname authorization does not authorize
+	// private/special resolved IPs; only an explicitly signed private IP
+	// target may be reached. With a real dialer, probing is pinned to the
+	// validated IPs so DNS cannot rebind between check and connect.
+	dialHost := host
+	if ip := net.ParseIP(host); ip != nil {
+		if !policy.DestinationIPAllowed(ip, sc) {
+			return "", fmt.Errorf("edge: portscan target %q is not an authorized destination for this scope", host)
+		}
+	} else if e.dialer == nil || e.resolveOverride != nil {
+		resolve := e.resolveOverride
+		if resolve == nil {
+			resolve = func(ctx context.Context, h string) ([]net.IP, error) {
+				addrs, err := net.DefaultResolver.LookupIPAddr(ctx, h)
+				if err != nil {
+					return nil, err
+				}
+				ips := make([]net.IP, 0, len(addrs))
+				for _, a := range addrs {
+					ips = append(ips, a.IP)
+				}
+				return ips, nil
+			}
+		}
+		ips, err := resolve(ctx, host)
+		if err != nil {
+			return "", fmt.Errorf("edge: DNS resolution failed for %q: %w", host, err)
+		}
+		if err := policy.ValidateResolvedDestination(ips, sc); err != nil {
+			return "", err
+		}
+		dialHost = ips[0].String()
+	}
+	dialer := e.dialer
 	if dialer == nil {
 		var nd net.Dialer
 		dialer = func(ctx context.Context, addr string) (net.Conn, error) {
@@ -103,7 +155,7 @@ func (e *PortScanExecutor) Execute(ctx context.Context, intent *edgev1.Intent) (
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				addr := net.JoinHostPort(strings.Split(target, ":")[0], fmt.Sprintf("%d", ports[idx]))
+				addr := net.JoinHostPort(dialHost, fmt.Sprintf("%d", ports[idx]))
 				portCtx, cancel := context.WithTimeout(ctx, portTimeout)
 				conn, err := dialer(portCtx, addr)
 				cancel()
