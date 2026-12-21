@@ -335,9 +335,19 @@ func (a *Authority) WaitAudit(t AuditTicket) error {
 		a.seq.mu.Unlock()
 		return err
 	}
-	if slot.state == slotFailedCapacity {
+	// Recorded outcome precedes waiting (§6.2.2): a failed or
+	// sealed-unresolved slot behind a gap may never be reached by the
+	// writer, so its outcome must not wait out the deadline.
+	switch slot.state {
+	case slotAppended:
+		a.seq.mu.Unlock()
+		return nil
+	case slotFailedCapacity:
 		a.seq.mu.Unlock()
 		return ErrAuditSaturated
+	case slotFailed, slotSealedUnresolved:
+		a.seq.mu.Unlock()
+		return fmt.Errorf("%w: seq %d %s", ErrAuditFailed, slot.seq, slot.state)
 	}
 	done := slot.done
 	a.seq.mu.Unlock()

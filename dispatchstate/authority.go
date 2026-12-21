@@ -365,15 +365,21 @@ func (a *Authority) reserveLocked(kind EventKind, safety bool, op, scopeID strin
 		return reserveResult{}, ErrEvidenceSeqExhausted
 	}
 	a.seq.mu.Lock()
+	sealedNow := a.seq.sealed
 	atCap := a.seq.outstanding >= a.cfg.OutstandingCap || len(a.seq.registry) >= a.cfg.MaxIssuedSlots
 	a.seq.mu.Unlock()
+	if sealedNow && !safety {
+		// §6.2.8(a): reservation is impossible once sealed — zero
+		// ticket, no sequence allocated, no registry growth.
+		return reserveResult{}, ErrWriterSealed
+	}
 	if atCap {
 		if !safety {
 			a.atCapDenials++
 			a.latchDegradedLocked("audit reservation cap exhausted")
 			return reserveResult{}, ErrAuditSaturated
 		}
-		if a.degraded || sealed {
+		if a.degraded || sealedNow {
 			a.appendRingLocked(op, kind, scopeID, leaseID, a.stateReferenceLocked())
 			return reserveResult{ring: true}, nil
 		}
